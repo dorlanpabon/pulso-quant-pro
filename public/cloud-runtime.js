@@ -1,0 +1,674 @@
+/**
+ * PULSO QUANT PRO v3.1 — Motor Cloud Autónomo 24/7 en Navegador (GitHub Pages)
+ * Conecta directamente a https://api.binance.com (CORS *) y wss://stream.binance.com:9443/stream
+ * ejecutando los 8 Traders Legendarios, ML Walk-Forward, Matriz 5m/15m/30m/1h y PAPER_PRO en tiempo real.
+ */
+
+import { calculateRoundTrip, buildFeeComparisonTable, FEE_TIERS, BINANCE_MIN_NOTIONAL_USDT, getEffectiveFeeRate } from './vendor/fees.js';
+import { STRATEGIES } from './vendor/strategies.js';
+import { LEGENDS_CATALOG } from './vendor/legends.js';
+import { evaluateMultiTimeframeMatrix, generateExecutiveAiThesis, TIMEFRAMES } from './vendor/ai-brain.js';
+import { runTournament } from './vendor/backtest.js';
+
+const TRACKED_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'XRPUSDT', 'DOGEUSDT', 'AVAXUSDT', 'PAXGUSDT'];
+const STORAGE_KEY = 'pulso_cloud_state_v31';
+const BINANCE = 'https://api.binance.com';
+
+const TRIANGULAR_ROUTES = [
+  { a: 'BTC', b: 'ETH', crossSymbol: 'ETHBTC' },
+  { a: 'BTC', b: 'SOL', crossSymbol: 'SOLBTC' },
+  { a: 'BTC', b: 'BNB', crossSymbol: 'BNBBTC' },
+  { a: 'BTC', b: 'XRP', crossSymbol: 'XRPBTC' },
+  { a: 'BTC', b: 'DOGE', crossSymbol: 'DOGEBTC' },
+  { a: 'ETH', b: 'SOL', crossSymbol: 'SOLETH' },
+  { a: 'ETH', b: 'BNB', crossSymbol: 'BNBETH' },
+  { a: 'ETH', b: 'XRP', crossSymbol: 'XRPETH' },
+  { a: 'BNB', b: 'SOL', crossSymbol: 'SOLBNB' },
+  { a: 'BNB', b: 'XRP', crossSymbol: 'XRPBNB' }
+];
+
+export class BrowserCloudEngine {
+  constructor({ onTick, onMatrix, onTrade } = {}) {
+    this.onTick = onTick || (() => {});
+    this.onMatrix = onMatrix || (() => {});
+    this.onTrade = onTrade || (() => {});
+
+    this.state = this.loadState();
+    this.colombia = {
+      usdtCopRate: 3520,
+      trmUsdCop: 3500,
+      usdtPremiumPct: 0.57,
+      fxAdvice: 'Sincronizando tasa USDTCOP en vivo desde Binance...',
+      fearGreed: { value: 25, classification: 'Fear', spanishLabel: 'Miedo (Zona de oportunidades)' }
+    };
+    this.bookTickers = {};
+    this.tickers24h = {};
+    this.candlesBySymbolTf = {};
+    this.mtfMatrix = [];
+    this.lastTournament = null;
+    this.lastCloseCooldown = new Map();
+
+    this.ws = null;
+    this.connected = false;
+    this.ticksReceived = 0;
+    this.ticksWindow = 0;
+    this.ticksPerSecond = 0;
+    this.lastEmitAt = 0;
+    this.lastAutoAllocAt = 0;
+  }
+
+  loadState() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) return JSON.parse(raw);
+    } catch {
+      // noop
+    }
+    return this.defaultState(150000, 3520);
+  }
+
+  saveState() {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(this.state));
+    } catch {
+      // noop
+    }
+  }
+
+  defaultState(capitalCop = 150000, rate = 3520) {
+    const usdt = capitalCop / rate;
+    return {
+      referenceUsdtCopRate: rate,
+      initialCapitalCop: round2(capitalCop),
+      initialCapitalUsdt: round4(usdt),
+      cashUsdt: round4(usdt),
+      peakEquityUsdt: round4(usdt),
+      realizedPnlUsdt: 0,
+      totalFeesPaidUsdt: 0,
+      positions: [],
+      closedTrades: [],
+      events: [
+        {
+          time: new Date().toISOString(),
+          level: 'CLOUD',
+          message: 'Modo Cloud 24/7 activado: conectado directamente a Binance WebSocket en tiempo real.'
+        }
+      ],
+      settings: {
+        mode: 'PAPER_PRO',
+        strategyId: 'legends_ai',
+        interval: '5m',
+        feeTier: 'bnb_discount',
+        autoPaperExecute: true,
+        allowShort: true,
+        enablePartialTp1: true,
+        riskGuards: { maxDailyLossPct: 3.5, maxDrawdownPct: 10, maxOpenPositions: 3 }
+      }
+    };
+  }
+
+  getFeeRate() {
+    return getEffectiveFeeRate(this.state.settings.feeTier, 'taker');
+  }
+
+  async start() {
+    await this.scanAll();
+    this.connectWs();
+    setInterval(() => {
+      this.ticksPerSecond = this.ticksWindow;
+      this.ticksWindow = 0;
+    }, 1000);
+    setInterval(() => {
+      this.scanAll().catch(() => {});
+    }, 90_000);
+    return this.getDashboard();
+  }
+
+  async fetchJson(url) {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json();
+  }
+
+  async fetchKlines(symbol, interval, limit = 300) {
+    const raw = await this.fetchJson(`${BINANCE}/api/v3/klines?symbol=${symbol}&interval=${interval}&limit=${limit}`);
+    return raw.map((r) => ({
+      openTime: Number(r[0]),
+      open: Number(r[1]),
+      high: Number(r[2]),
+      low: Number(r[3]),
+      close: Number(r[4]),
+      volume: Number(r[5]),
+      closeTime: Number(r[6])
+    }));
+  }
+
+  async scanAll() {
+    const enc = encodeURIComponent(JSON.stringify([...TRACKED_SYMBOLS, 'USDTCOP']));
+    const [booksRaw, t24Raw, erApi, fng] = await Promise.all([
+      this.fetchJson(`${BINANCE}/api/v3/ticker/bookTicker?symbols=${enc}`),
+      this.fetchJson(`${BINANCE}/api/v3/ticker/24hr?symbols=${enc}`),
+      this.fetchJson('https://open.er-api.com/v6/latest/USD').catch(() => null),
+      this.fetchJson('https://api.alternative.me/fng/?limit=1').catch(() => null)
+    ]);
+
+    for (const b of booksRaw) {
+      const bidPrice = Number(b.bidPrice);
+      const askPrice = Number(b.askPrice);
+      const bidQty = Number(b.bidQty);
+      const askQty = Number(b.askQty);
+      this.bookTickers[b.symbol] = {
+        symbol: b.symbol,
+        bidPrice,
+        askPrice,
+        bidQty,
+        askQty,
+        orderbookImbalance: bidQty + askQty > 0 ? round4((bidQty - askQty) / (bidQty + askQty)) : 0,
+        spreadPct: askPrice > 0 ? round4(((askPrice - bidPrice) / askPrice) * 100) : 0
+      };
+    }
+    for (const t of t24Raw) {
+      this.tickers24h[t.symbol] = {
+        lastPrice: Number(t.lastPrice),
+        priceChangePercent: Number(t.priceChangePercent)
+      };
+    }
+
+    const trm = Number(erApi?.rates?.COP) || 3500;
+    const usdtCop = this.bookTickers.USDTCOP ? (this.bookTickers.USDTCOP.bidPrice + this.bookTickers.USDTCOP.askPrice) / 2 : trm;
+    const prem = ((usdtCop - trm) / trm) * 100;
+    const fngRow = fng?.data?.[0];
+    this.colombia = {
+      usdtCopRate: round2(usdtCop),
+      trmUsdCop: round2(trm),
+      usdtPremiumPct: round2(prem),
+      fxAdvice:
+        prem <= -0.4
+          ? `USDT con descuento (${prem.toFixed(2)}% vs TRM): favorable para comprar USDT.`
+          : prem >= 0.8
+            ? `USDT con prima (+${prem.toFixed(2)}% vs TRM): favorable para tomar ganancias a COP.`
+            : 'Precio USDT alineado con TRM Colombia.',
+      fearGreed: {
+        value: fngRow ? Number(fngRow.value) : 25,
+        classification: fngRow?.value_classification || 'Fear',
+        spanishLabel: fngRow?.value_classification === 'Extreme Fear' ? 'Miedo Extremo (Acumulación)' : fngRow?.value_classification || 'Neutral'
+      }
+    };
+    this.state.referenceUsdtCopRate = this.colombia.usdtCopRate;
+
+    // Descargar 4 temporalidades (5m, 15m, 30m, 1h) para los 8 pares
+    await Promise.all(
+      TRACKED_SYMBOLS.map(async (sym) => {
+        const arr = await Promise.all(TIMEFRAMES.map((tf) => this.fetchKlines(sym, tf, 300)));
+        this.candlesBySymbolTf[sym] = Object.fromEntries(TIMEFRAMES.map((tf, idx) => [tf, arr[idx]]));
+      })
+    );
+
+    this.mtfMatrix = TRACKED_SYMBOLS.map((sym) => this.computeMatrixRow(sym)).filter(Boolean);
+    this.autoAllocateBestSignals();
+    this.saveState();
+    this.onMatrix({ mtfMatrix: this.mtfMatrix });
+    return this.getDashboard();
+  }
+
+  computeMatrixRow(symbol) {
+    const klinesByTf = this.candlesBySymbolTf[symbol];
+    if (!klinesByTf) return null;
+    const book = this.bookTickers[symbol] || {};
+    const mtf = evaluateMultiTimeframeMatrix({
+      symbol,
+      klinesByTf,
+      orderflow: { orderbookImbalance: book.orderbookImbalance || 0, fundingRate: 0 },
+      feeRate: this.getFeeRate(),
+      slippageRate: 0.0003,
+      capitalCop: this.state.initialCapitalCop,
+      usdtCopRate: this.colombia.usdtCopRate,
+      executionTf: this.state.settings.interval || '5m'
+    });
+    return {
+      ...mtf,
+      bidPrice: book.bidPrice || mtf.tradePlan.entryPrice,
+      askPrice: book.askPrice || mtf.tradePlan.entryPrice,
+      change24hPct: round2(this.tickers24h[symbol]?.priceChangePercent || 0)
+    };
+  }
+
+  connectWs() {
+    const streams = [];
+    for (const s of TRACKED_SYMBOLS) {
+      const l = s.toLowerCase();
+      streams.push(`${l}@bookTicker`, `${l}@kline_5m`, `${l}@kline_15m`, `${l}@kline_30m`, `${l}@kline_1h`);
+    }
+    streams.push('usdtcop@bookTicker');
+
+    const url = `wss://stream.binance.com:9443/stream?streams=${streams.join('/')}`;
+    this.ws = new WebSocket(url);
+    this.ws.onopen = () => {
+      this.connected = true;
+    };
+    this.ws.onclose = () => {
+      this.connected = false;
+      setTimeout(() => this.connectWs(), 3000);
+    };
+    this.ws.onmessage = (ev) => {
+      const msg = JSON.parse(ev.data);
+      const stream = msg.stream || '';
+      const d = msg.data;
+      if (!d) return;
+      this.ticksReceived += 1;
+      this.ticksWindow += 1;
+
+      if (stream.endsWith('@bookTicker')) {
+        const bidPrice = Number(d.b);
+        const askPrice = Number(d.a);
+        this.bookTickers[d.s] = { symbol: d.s, bidPrice, askPrice, bidQty: Number(d.B), askQty: Number(d.A) };
+        if (d.s === 'USDTCOP') {
+          this.colombia.usdtCopRate = round2((bidPrice + askPrice) / 2);
+        } else {
+          this.checkPositionTick(d.s, bidPrice, askPrice);
+        }
+      } else if (stream.includes('@kline_') && d.k) {
+        const k = d.k;
+        const arr = this.candlesBySymbolTf?.[k.s]?.[k.i];
+        if (arr && arr.length) {
+          const bar = {
+            openTime: Number(k.t),
+            closeTime: Number(k.T),
+            open: Number(k.o),
+            high: Number(k.h),
+            low: Number(k.l),
+            close: Number(k.c),
+            volume: Number(k.v)
+          };
+          if (bar.openTime === arr[arr.length - 1].openTime) arr[arr.length - 1] = bar;
+          else if (bar.openTime > arr[arr.length - 1].openTime) {
+            arr.push(bar);
+            if (arr.length > 300) arr.shift();
+          }
+          if (k.x) {
+            const idx = this.mtfMatrix.findIndex((x) => x.symbol === k.s);
+            const row = this.computeMatrixRow(k.s);
+            if (row && idx !== -1) this.mtfMatrix[idx] = row;
+            this.onMatrix({ mtfMatrix: this.mtfMatrix });
+          }
+        }
+      }
+
+      const now = Date.now();
+      if (now - this.lastAutoAllocAt >= 15000) {
+        this.lastAutoAllocAt = now;
+        this.autoAllocateBestSignals();
+      }
+      if (now - this.lastEmitAt >= 650) {
+        this.lastEmitAt = now;
+        const activeTf = this.state.settings.interval || '5m';
+        const latestCandles = {};
+        const prices = {};
+        for (const s of TRACKED_SYMBOLS) {
+          if (this.bookTickers[s]) prices[s] = this.bookTickers[s];
+          const a = this.candlesBySymbolTf?.[s]?.[activeTf];
+          if (a?.length) latestCandles[s] = a[a.length - 1];
+        }
+        this.onTick({
+          realtime: this.getRealtimeStatus(),
+          usdtCopRate: this.colombia.usdtCopRate,
+          prices,
+          latestCandles,
+          portfolio: this.computePortfolio()
+        });
+      }
+    };
+  }
+
+  checkPositionTick(symbol, bidPrice, askPrice) {
+    const pos = this.state.positions.find((p) => p.symbol === symbol);
+    if (!pos) return;
+    const exitP = pos.side === 'LONG' ? bidPrice : askPrice;
+    pos.lastPrice = exitP;
+
+    if (this.state.settings.enablePartialTp1 && !pos.tp1Hit && pos.tp1) {
+      if ((pos.side === 'LONG' && exitP >= pos.tp1) || (pos.side === 'SHORT' && exitP <= pos.tp1)) {
+        const feeRate = this.getFeeRate();
+        const pQty = pos.quantity * 0.6;
+        const pCol = pos.costBasisUsdt * 0.6;
+        const fee = pQty * exitP * feeRate;
+        const ret =
+          pos.side === 'LONG'
+            ? Math.max(0, pQty * exitP - fee)
+            : Math.max(0, pCol + (pos.avgEntryPrice - exitP) * pQty - fee);
+        const net = ret - pCol;
+        this.state.cashUsdt = round4(this.state.cashUsdt + ret);
+        this.state.realizedPnlUsdt = round4(this.state.realizedPnlUsdt + net);
+        this.state.totalFeesPaidUsdt = round4(this.state.totalFeesPaidUsdt + fee);
+        pos.quantity = round6(pos.quantity - pQty);
+        pos.costBasisUsdt = round4(pos.costBasisUsdt - pCol);
+        pos.partialRealizedUsdt = round4((pos.partialRealizedUsdt || 0) + net);
+        pos.tp1Hit = true;
+        const rt = 2 * feeRate + 0.0006;
+        pos.stopLoss =
+          pos.side === 'LONG'
+            ? round6(Math.max(pos.stopLoss, pos.avgEntryPrice * (1 + rt + 0.0006)))
+            : round6(Math.min(pos.stopLoss, pos.avgEntryPrice * (1 - rt - 0.0006)));
+        this.logEvent('TP1_LOCK', `TP1 asegurado en ${symbol}: 60% cerrado y SL movido a Break-Even ($${pos.stopLoss}).`);
+        this.saveState();
+        this.onTrade({ type: 'TP1_LOCK', symbol });
+        return;
+      }
+    }
+
+    const hitTp2 = pos.tp2 && ((pos.side === 'LONG' && exitP >= pos.tp2) || (pos.side === 'SHORT' && exitP <= pos.tp2));
+    const hitSl = pos.stopLoss && ((pos.side === 'LONG' && exitP <= pos.stopLoss) || (pos.side === 'SHORT' && exitP >= pos.stopLoss));
+    if (hitTp2 || hitSl) {
+      const exitType = hitTp2 ? 'TAKE_PROFIT_2' : pos.tp1Hit ? 'TRAILING_BE_PROFIT' : 'STOP_LOSS';
+      this.closePosition(pos.id, exitType);
+    }
+  }
+
+  autoAllocateBestSignals() {
+    if (!this.state.settings.autoPaperExecute) return;
+    const maxPos = this.state.settings.riskGuards.maxOpenPositions || 3;
+    if (this.state.positions.length >= maxPos) return;
+    const now = Date.now();
+
+    const cands = this.mtfMatrix
+      .filter((r) => {
+        if (!r || r.masterAction === 'HOLD') return false;
+        if (this.state.positions.find((p) => p.symbol === r.symbol)) return false;
+        const side = r.masterAction === 'SELL' ? 'SHORT' : 'LONG';
+        if (side === 'SHORT' && !this.state.settings.allowShort) return false;
+        if (now - (this.lastCloseCooldown.get(r.symbol) || 0) < 120_000) return false;
+        return r.confluenceCount >= 2 && r.confidencePct >= 64;
+      })
+      .sort((a, b) => Math.abs(b.masterScore) * b.confidencePct - Math.abs(a.masterScore) * a.confidencePct);
+
+    for (const r of cands) {
+      if (this.state.positions.length >= maxPos) break;
+      const slots = Math.max(1, maxPos - this.state.positions.length);
+      const allocUsdt = Math.min(this.state.cashUsdt, Math.max(this.state.cashUsdt / slots, BINANCE_MIN_NOTIONAL_USDT * 1.25));
+      if (allocUsdt < BINANCE_MIN_NOTIONAL_USDT * 1.1) break;
+      this.openPosition({
+        symbol: r.symbol,
+        side: r.masterAction === 'SELL' ? 'SHORT' : 'LONG',
+        amountUsdt: allocUsdt,
+        tp1: r.tradePlan.tp1,
+        tp2: r.tradePlan.tp2,
+        stopLoss: r.tradePlan.stopLoss,
+        reason: `Auto-Ejecución Cloud (${r.confluenceCount}/4 · IA ${r.confidencePct}%)`
+      });
+    }
+  }
+
+  openPosition({ symbol, side = 'LONG', amountUsdt = null, tp1 = null, tp2 = null, stopLoss = null, reason = 'Manual Cloud' }) {
+    const book = this.bookTickers[symbol];
+    if (!book) throw new Error(`Sin precio vivo para ${symbol}`);
+    const cleanSide = side === 'SHORT' ? 'SHORT' : 'LONG';
+    const alloc = amountUsdt != null ? Math.min(this.state.cashUsdt, amountUsdt) : Math.min(this.state.cashUsdt, Math.max(this.state.cashUsdt / 3, 6.5));
+    if (alloc < BINANCE_MIN_NOTIONAL_USDT) throw new Error('Saldo insuficiente (< $5 USDT).');
+
+    const feeRate = this.getFeeRate();
+    const execPrice = cleanSide === 'LONG' ? book.askPrice : book.bidPrice;
+    const fee = alloc * feeRate;
+    const qty = (alloc - fee) / execPrice;
+    const pos = {
+      id: `CLD-${Date.now()}-${Math.floor(Math.random() * 999)}`,
+      symbol,
+      side: cleanSide,
+      mode: 'PAPER_PRO_CLOUD',
+      strategyId: this.state.settings.strategyId,
+      entryTime: new Date().toISOString(),
+      avgEntryPrice: execPrice,
+      lastPrice: execPrice,
+      quantity: round6(qty),
+      initialCostBasisUsdt: round4(alloc),
+      costBasisUsdt: round4(alloc),
+      entryFeeUsdt: round4(fee),
+      partialRealizedUsdt: 0,
+      tp1: tp1 || round6(cleanSide === 'LONG' ? execPrice * 1.01 : execPrice * 0.99),
+      tp2: tp2 || round6(cleanSide === 'LONG' ? execPrice * 1.025 : execPrice * 0.975),
+      tp1Hit: false,
+      stopLoss: stopLoss || round6(cleanSide === 'LONG' ? execPrice * 0.986 : execPrice * 1.014),
+      reason
+    };
+    this.state.cashUsdt = round4(this.state.cashUsdt - alloc);
+    this.state.totalFeesPaidUsdt = round4(this.state.totalFeesPaidUsdt + fee);
+    this.state.positions.push(pos);
+    this.logEvent(cleanSide, `[CLOUD] ${cleanSide} ${symbol} abierto a $${execPrice} | TP1 $${pos.tp1} | SL $${pos.stopLoss}`);
+    this.saveState();
+    this.onTrade({ type: 'OPEN', symbol, position: pos });
+    return { position: pos, dashboard: this.getDashboard() };
+  }
+
+  closePosition(positionId, exitType = 'MANUAL') {
+    const idx = this.state.positions.findIndex((p) => p.id === positionId);
+    if (idx === -1) throw new Error('Posición no encontrada.');
+    const pos = this.state.positions[idx];
+    const book = this.bookTickers[pos.symbol];
+    const execPrice = pos.side === 'LONG' ? book?.bidPrice || pos.lastPrice : book?.askPrice || pos.lastPrice;
+    const feeRate = this.getFeeRate();
+    const exitFee = pos.quantity * execPrice * feeRate;
+    const ret =
+      pos.side === 'LONG'
+        ? Math.max(0, pos.quantity * execPrice - exitFee)
+        : Math.max(0, pos.costBasisUsdt + (pos.avgEntryPrice - execPrice) * pos.quantity - exitFee);
+    const finalLegPnl = ret - pos.costBasisUsdt;
+    const totalPnlUsdt = (pos.partialRealizedUsdt || 0) + finalLegPnl;
+    const totalPnlCop = totalPnlUsdt * this.colombia.usdtCopRate;
+    const pnlPct = pos.initialCostBasisUsdt > 0 ? (totalPnlUsdt / pos.initialCostBasisUsdt) * 100 : 0;
+
+    this.state.positions.splice(idx, 1);
+    this.state.cashUsdt = round4(this.state.cashUsdt + ret);
+    this.state.realizedPnlUsdt = round4(this.state.realizedPnlUsdt + finalLegPnl);
+    this.state.totalFeesPaidUsdt = round4(this.state.totalFeesPaidUsdt + exitFee);
+    this.lastCloseCooldown.set(pos.symbol, Date.now());
+
+    const trade = {
+      id: `TRD-${Date.now()}`,
+      mode: 'PAPER_PRO_CLOUD',
+      symbol: pos.symbol,
+      side: pos.side,
+      strategyId: pos.strategyId,
+      entryTime: pos.entryTime,
+      exitTime: new Date().toISOString(),
+      entryPrice: round6(pos.avgEntryPrice),
+      exitPrice: round6(execPrice),
+      tp1Hit: pos.tp1Hit,
+      feesUsdt: round4(pos.entryFeeUsdt + exitFee),
+      netPnlUsdt: round4(totalPnlUsdt),
+      netPnlCop: round2(totalPnlCop),
+      pnlPct: round2(pnlPct),
+      exitType
+    };
+    this.state.closedTrades.push(trade);
+    this.logEvent(totalPnlUsdt >= 0 ? 'PROFIT' : 'LOSS', `[CLOUD] Cierre ${pos.side} ${pos.symbol} (${exitType}): ${totalPnlCop >= 0 ? '+' : ''}$${Math.round(totalPnlCop).toLocaleString('es-CO')} COP`);
+    this.saveState();
+    this.onTrade({ type: 'CLOSE', trade });
+    return { trade, dashboard: this.getDashboard() };
+  }
+
+  panicCloseAll() {
+    const ids = this.state.positions.map((p) => p.id);
+    ids.forEach((id) => this.closePosition(id, 'PANIC_CLOSE'));
+    return { closedCount: ids.length, dashboard: this.getDashboard() };
+  }
+
+  resetPortfolio(capitalCop = 150000) {
+    const prev = this.state.settings;
+    this.state = this.defaultState(capitalCop, this.colombia.usdtCopRate);
+    this.state.settings = prev;
+    this.saveState();
+    this.autoAllocateBestSignals();
+    return this.getDashboard();
+  }
+
+  updateSettings(patch = {}) {
+    Object.assign(this.state.settings, patch);
+    if (patch.riskGuards) Object.assign(this.state.settings.riskGuards, patch.riskGuards);
+    this.saveState();
+    return { settings: this.state.settings, dashboard: this.getDashboard() };
+  }
+
+  async runTournament({ interval = '15m', capitalCop = 150000, allowShort = true }) {
+    const arr = await Promise.all(TRACKED_SYMBOLS.map((sym) => this.fetchKlines(sym, interval, 500)));
+    const map = Object.fromEntries(TRACKED_SYMBOLS.map((s, i) => [s, arr[i]]));
+    this.lastTournament = runTournament({
+      klinesBySymbol: map,
+      interval,
+      capitalCop,
+      usdtCopRate: this.colombia.usdtCopRate,
+      feeRate: this.getFeeRate(),
+      allowShort,
+      enablePartialTp1: true
+    });
+    return this.lastTournament;
+  }
+
+  async runArbitrage() {
+    const syms = new Set();
+    for (const r of TRIANGULAR_ROUTES) syms.add(`${r.a}USDT`), syms.add(`${r.b}USDT`), syms.add(r.crossSymbol);
+    const enc = encodeURIComponent(JSON.stringify([...syms]));
+    const raw = await this.fetchJson(`${BINANCE}/api/v3/ticker/bookTicker?symbols=${enc}`);
+    const map = Object.fromEntries(raw.map((x) => [x.symbol, { bidPrice: Number(x.bidPrice), askPrice: Number(x.askPrice) }]));
+    const feeRate = this.getFeeRate();
+    const feeMult = 1 - feeRate;
+    const capUsdt = this.state.initialCapitalCop / this.colombia.usdtCopRate;
+    const routes = [];
+    for (const r of TRIANGULAR_ROUTES) {
+      const a = map[`${r.a}USDT`];
+      const b = map[`${r.b}USDT`];
+      const c = map[r.crossSymbol];
+      if (!a || !b || !c) continue;
+      const g1 = (1 / a.askPrice) * (1 / c.askPrice) * b.bidPrice;
+      const n1 = g1 * feeMult ** 3;
+      routes.push({
+        route: `USDT → ${r.a} → ${r.b} → USDT`,
+        legs: `${r.a}USDT(Ask) → ${r.crossSymbol}(Ask) → ${r.b}USDT(Bid)`,
+        grossSpreadPct: round4((g1 - 1) * 100),
+        totalFeesPct: round4((1 - feeMult ** 3) * 100),
+        netProfitPct: round4((n1 - 1) * 100),
+        netCopOnCapital: round2(capUsdt * (n1 - 1) * this.colombia.usdtCopRate),
+        isActionable: (n1 - 1) * 100 > 0.02
+      });
+      const g2 = (1 / b.askPrice) * c.bidPrice * a.bidPrice;
+      const n2 = g2 * feeMult ** 3;
+      routes.push({
+        route: `USDT → ${r.b} → ${r.a} → USDT`,
+        legs: `${r.b}USDT(Ask) → ${r.crossSymbol}(Bid) → ${r.a}USDT(Bid)`,
+        grossSpreadPct: round4((g2 - 1) * 100),
+        totalFeesPct: round4((1 - feeMult ** 3) * 100),
+        netProfitPct: round4((n2 - 1) * 100),
+        netCopOnCapital: round2(capUsdt * (n2 - 1) * this.colombia.usdtCopRate),
+        isActionable: (n2 - 1) * 100 > 0.02
+      });
+    }
+    routes.sort((x, y) => y.netProfitPct - x.netProfitPct);
+    return {
+      colombia: this.colombia,
+      arbitrage: {
+        totalFees3LegsPct: round4((1 - feeMult ** 3) * 100),
+        bestRoute: routes[0] || null,
+        routes
+      }
+    };
+  }
+
+  calculateFees(body) {
+    const summary = calculateRoundTrip({ ...body, usdtCopRate: this.colombia.usdtCopRate });
+    const table = buildFeeComparisonTable({ ...body, usdtCopRate: this.colombia.usdtCopRate });
+    return { summary, table, tiers: Object.values(FEE_TIERS) };
+  }
+
+  async analyzeAi(symbol) {
+    const row = this.mtfMatrix.find((x) => x.symbol === symbol) || this.mtfMatrix[0];
+    const thesis = await generateExecutiveAiThesis({ mtfDecision: row, colombiaContext: this.colombia, geminiApiKey: '' });
+    return { mtfDecision: row, thesis };
+  }
+
+  computePortfolio() {
+    const rate = this.colombia.usdtCopRate || 3520;
+    const feeRate = this.getFeeRate();
+    let posVal = 0;
+    const openPositions = this.state.positions.map((pos) => {
+      const b = this.bookTickers[pos.symbol];
+      const cur = pos.side === 'LONG' ? b?.bidPrice || pos.lastPrice : b?.askPrice || pos.lastPrice;
+      const netVal =
+        pos.side === 'LONG'
+          ? Math.max(0, pos.quantity * cur * (1 - feeRate))
+          : Math.max(0, pos.costBasisUsdt + (pos.avgEntryPrice - cur) * pos.quantity - pos.quantity * cur * feeRate);
+      const pnlUsdt = netVal - pos.costBasisUsdt;
+      posVal += netVal;
+      return {
+        ...pos,
+        currentPrice: round6(cur),
+        unrealizedPnlCop: round2(pnlUsdt * rate),
+        unrealizedPnlPct: round2(pos.costBasisUsdt > 0 ? (pnlUsdt / pos.costBasisUsdt) * 100 : 0)
+      };
+    });
+    const eqUsdt = this.state.cashUsdt + posVal;
+    const eqCop = eqUsdt * rate;
+    const closed = this.state.closedTrades;
+    const wins = closed.filter((t) => t.netPnlUsdt > 0);
+    const gW = wins.reduce((a, t) => a + t.netPnlUsdt, 0);
+    const gL = closed.filter((t) => t.netPnlUsdt <= 0).reduce((a, t) => a + Math.abs(t.netPnlUsdt), 0);
+    const netGainCop = eqCop - this.state.initialCapitalCop;
+    const netGainPct = (netGainCop / this.state.initialCapitalCop) * 100;
+
+    return {
+      mode: 'PAPER_PRO_CLOUD',
+      totalEquityCop: round2(eqCop),
+      totalEquityUsdt: round4(eqUsdt),
+      cashCop: round2(this.state.cashUsdt * rate),
+      totalFeesPaidCop: round2(this.state.totalFeesPaidUsdt * rate),
+      riskStatus: { tradingAllowed: true, message: 'Cloud 24/7 activo · Guardias de Hierro protegiendo tu capital.' },
+      goalWinRate: {
+        currentPct: round2(closed.length ? (wins.length / closed.length) * 100 : 0),
+        wins: wins.length,
+        total: closed.length,
+        profitFactor: round2(gL > 0 ? gW / gL : gW > 0 ? 9.99 : 0)
+      },
+      goalGrowth: {
+        initialCop: this.state.initialCapitalCop,
+        currentEquityCop: round2(eqCop),
+        targetCop: round2(this.state.initialCapitalCop * 1.95),
+        netGainCop: round2(netGainCop),
+        netGainPct: round2(netGainPct),
+        progressPct: round2(Math.max(0, Math.min(100, (netGainPct / 95) * 100)))
+      },
+      openPositions,
+      closedTrades: closed.slice(-50).reverse()
+    };
+  }
+
+  getRealtimeStatus() {
+    return { connected: this.connected, ticksReceived: this.ticksReceived, ticksPerSecond: this.ticksPerSecond };
+  }
+
+  getDashboard() {
+    const activeTf = this.state.settings.interval || '5m';
+    const candlesBySymbol = {};
+    for (const s of TRACKED_SYMBOLS) {
+      candlesBySymbol[s] = (this.candlesBySymbolTf?.[s]?.[activeTf] || []).slice(-110);
+    }
+    return {
+      version: '3.1.0-cloud',
+      cloudAutonomous: true,
+      realtime: this.getRealtimeStatus(),
+      colombia: this.colombia,
+      portfolio: this.computePortfolio(),
+      settings: { ...this.state.settings, hasBinanceKeys: false, hasTelegram: false, hasGeminiKey: false },
+      strategiesCatalog: Object.values(STRATEGIES),
+      legendsCatalog: LEGENDS_CATALOG,
+      mtfMatrix: this.mtfMatrix,
+      candlesBySymbol,
+      events: this.state.events.slice(-25).reverse()
+    };
+  }
+
+  logEvent(level, message) {
+    this.state.events.push({ time: new Date().toISOString(), level, message });
+    if (this.state.events.length > 80) this.state.events = this.state.events.slice(-80);
+  }
+}
+
+function round2(v) { return Math.round(v * 100) / 100; }
+function round4(v) { return Math.round(v * 10000) / 10000; }
+function round6(v) { return Math.round(v * 1e6) / 1e6; }

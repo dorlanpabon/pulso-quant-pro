@@ -1,0 +1,2 @@
+# Archivo de configuracion vacio intencional para evitar que cloudflared
+# herede reglas ingress/404 de ~/.cloudflared/config.yml al abrir Quick Tunnels.

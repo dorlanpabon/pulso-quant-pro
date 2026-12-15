@@ -1,0 +1,7 @@
+node_modules/
+data/secrets.json
+data/state.json
+data/production-access.json
+data/production-url.json
+.env
+*.log

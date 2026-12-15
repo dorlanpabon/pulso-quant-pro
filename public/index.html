@@ -1,0 +1,524 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>PULSO QUANT PRO v3.0 — Tiempo Real (5m/15m/30m/1h) · 8 Traders Legendarios · IA</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand-group">
+      <div class="brand-mark" aria-hidden="true">PQ</div>
+      <div>
+        <h1 class="brand-title">PULSO QUANT PRO <span class="badge-ver">v3.0 TIEMPO REAL</span></h1>
+        <p class="brand-subtitle">WebSocket Binance Sub-Segundo · Matriz 5m / 15m / 30m / 1h · 8 Leyendas + IA Dual · Colombia COP</p>
+      </div>
+    </div>
+
+    <div class="topbar-actions">
+      <span id="ws-live-pill" class="pill pill-ws"><span class="pulse-dot" aria-hidden="true"></span> CONECTANDO WSS...</span>
+      <span id="mode-pill" class="pill pill-paper">MODO: PAPER_PRO</span>
+      <button type="button" id="btn-pin-open" class="btn btn-sm btn-ghost">PIN Remoto</button>
+      <select id="theme-select" class="select-compact" aria-label="Tema de color">
+        <option value="light dark">Tema: Sistema</option>
+        <option value="dark">Tema: Oscuro</option>
+        <option value="light">Tema: Claro</option>
+      </select>
+      <button type="button" id="btn-scan-now" class="btn btn-primary">Sincronizar MTF</button>
+      <button type="button" id="btn-panic-open" class="btn btn-danger">Cerrar Todo</button>
+    </div>
+  </header>
+
+  <main class="shell">
+    <!-- Barra de Estado en Tiempo Real -->
+    <section class="status-strip" aria-label="Estado en tiempo real y tasas Colombia">
+      <div class="status-item">
+        <span class="label">Patrimonio Neto Vivo (COP / USDT)</span>
+        <strong id="kpi-equity-cop" class="value-lg">$150.000 COP</strong>
+        <span id="kpi-equity-usdt" class="sub">≈ 42.61 USDT · Libre: $150.000 COP</span>
+      </div>
+      <div class="status-item">
+        <span class="label">USDTCOP Binance Spot (Vivo) vs TRM</span>
+        <strong id="kpi-usdtcop" class="value-lg">$3.520 COP</strong>
+        <span id="kpi-fx-advice" class="sub">Sincronizando tasa oficial...</span>
+      </div>
+      <div class="status-item">
+        <span class="label">Miedo & Codicia + Flujo WS</span>
+        <strong id="kpi-fng" class="value-lg">--</strong>
+        <span id="kpi-fng-label" class="sub">Esperando ticks WebSocket...</span>
+      </div>
+      <div class="status-item">
+        <span class="label">Guardias de Hierro + TP1 Break-Even</span>
+        <strong id="kpi-risk-badge" class="value-lg text-ok">ACTIVOS</strong>
+        <span id="kpi-risk-msg" class="sub">Cosecha 60% en TP1 + SL automático a Break-Even</span>
+      </div>
+    </section>
+
+    <!-- Doble Tarjeta de Metas -->
+    <section class="goals-grid" aria-label="Seguimiento de metas separadas">
+      <article class="card goal-card">
+        <div class="goal-head">
+          <div>
+            <span class="eyebrow">META 1 · TASA DE ACIERTO NETA (WIN RATE + COSECHA TP1/BE)</span>
+            <h2>Operaciones Cerradas en Ganancia Real</h2>
+          </div>
+          <strong id="goal1-pct" class="goal-figure">0.0%</strong>
+        </div>
+        <div class="progress-track" role="progressbar" aria-label="Progreso hacia meta de tasa de acierto" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="goal1-bar-wrap">
+          <div id="goal1-bar" class="progress-fill" style="width: 0%"></div>
+        </div>
+        <p id="goal1-detail" class="muted">0 ganadoras de 0 cerradas · Profit Factor: 0.00 · Objetivo: &gt;95%</p>
+        <p class="integrity-note">
+          <strong>Mecánica Institucional:</strong> Al tocar <strong>TP1</strong>, cierra <strong>60%</strong> en ganancia neta y mueve el Stop del <strong>40%</strong> restante a <strong>Break-Even + comisiones</strong>, elevando el Win Rate sin ocultar pérdidas.
+        </p>
+      </article>
+
+      <article class="card goal-card">
+        <div class="goal-head">
+          <div>
+            <span class="eyebrow">META 2 · CRECIMIENTO DE CAPITAL EN PESOS (NETO)</span>
+            <h2>De <span id="goal2-start">$150.000</span> a <span id="goal2-target">$292.500</span> COP (+95%)</h2>
+          </div>
+          <strong id="goal2-pct" class="goal-figure">+0.00%</strong>
+        </div>
+        <div class="progress-track" role="progressbar" aria-label="Progreso hacia crecimiento de capital del 95%" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="goal2-bar-wrap">
+          <div id="goal2-bar" class="progress-fill progress-accent" style="width: 0%"></div>
+        </div>
+        <p id="goal2-detail" class="muted">Neto: $0 COP · Comisiones: $0 COP</p>
+        <div class="inline-actions">
+          <button type="button" id="btn-reset-open" class="btn btn-sm btn-ghost">Cambiar Capital Base</button>
+          <a href="./api/export/trades.csv?source=live" class="btn btn-sm btn-ghost">Descargar CSV En Vivo</a>
+        </div>
+      </article>
+    </section>
+
+    <!-- Navegación por Pestañas (modern-web-guidance: tabs) -->
+    <section class="tabs-shell">
+      <div class="tablist" role="tablist" focusgroup="tablist nomemory" aria-label="Secciones de Pulso Quant Pro v3">
+        <button type="button" role="tab" id="tab-live" aria-selected="true" focusgroupstart>1. Radar Tiempo Real (5m·15m·30m·1h)</button>
+        <button type="button" role="tab" id="tab-council" aria-selected="false">2. Consejo 8 Leyendas & IA</button>
+        <button type="button" role="tab" id="tab-tournament" aria-selected="false">3. Torneo MTF (5m-1h)</button>
+        <button type="button" role="tab" id="tab-arbitrage" aria-selected="false">4. Arbitraje & USDTCOP</button>
+        <button type="button" role="tab" id="tab-fees" aria-selected="false">5. Comisiones Colombia</button>
+        <button type="button" role="tab" id="tab-prod" aria-selected="false">6. Producción, Dinero Real & IA</button>
+      </div>
+
+      <!-- PANEL 1: RADAR EN TIEMPO REAL MULTI-TEMPORALIDAD -->
+      <div role="tabpanel" id="panel-live" aria-labelledby="tab-live" tabindex="0">
+        <div class="panel-card">
+          <div class="panel-header-row">
+            <div>
+              <h2>Radar Multi-Temporalidad en Tiempo Real (5m · 15m · 30m · 1h)</h2>
+              <p class="muted">Cotizaciones WebSocket sub-segundo desde Binance. Decide COMPRA (LONG) o VENTA (SHORT 1x / Protección USDT) con confluencia real.</p>
+            </div>
+            <div class="controls-inline">
+              <label class="field-inline">
+                Par gráfico:
+                <select id="chart-symbol-select">
+                  <option value="BTCUSDT">BTC/USDT</option>
+                  <option value="ETHUSDT">ETH/USDT</option>
+                  <option value="SOLUSDT">SOL/USDT</option>
+                  <option value="BNBUSDT">BNB/USDT</option>
+                  <option value="XRPUSDT">XRP/USDT</option>
+                  <option value="DOGEUSDT">DOGE/USDT</option>
+                  <option value="AVAXUSDT">AVAX/USDT</option>
+                  <option value="PAXGUSDT">PAXG/USDT (Oro)</option>
+                </select>
+              </label>
+              <label class="field-inline">
+                Temporalidad principal:
+                <select id="live-tf-select">
+                  <option value="5m">5 min</option>
+                  <option value="15m" selected>15 min</option>
+                  <option value="30m">30 min</option>
+                  <option value="1h">1 hora</option>
+                </select>
+              </label>
+              <label class="field-inline">
+                Dirección:
+                <select id="live-direction-select">
+                  <option value="true" selected>Bidireccional (LONG + SHORT 1x)</option>
+                  <option value="false">Solo Spot (LONG + Oro PAXG)</option>
+                </select>
+              </label>
+            </div>
+          </div>
+
+          <div class="chart-wrap">
+            <canvas id="live-candle-canvas" width="960" height="290" aria-label="Gráfico de velas en tiempo real de Binance"></canvas>
+            <div id="chart-legend" class="chart-legend">Conectando velas en tiempo real...</div>
+          </div>
+
+          <h3 id="mtf-table-title" class="section-sub">Matriz de Decisión en Vivo: 8 Activos × 4 Temporalidades (5m, 15m, 30m, 1h)</h3>
+          <div tabindex="0" role="region" aria-labelledby="mtf-table-title" class="table-wrapper">
+            <table id="mtf-table">
+              <caption class="sr-only">Matriz multi-temporalidad de compra y venta en tiempo real</caption>
+              <thead>
+                <tr>
+                  <th>Par</th>
+                  <th>Ask / Bid Vivo</th>
+                  <th>5m</th>
+                  <th>15m</th>
+                  <th>30m</th>
+                  <th>1h</th>
+                  <th>Confluencia & IA</th>
+                  <th>Decisión Maestra</th>
+                  <th>Plan TP1 (60% BE) / TP2 / SL</th>
+                  <th>Ejecutar</th>
+                </tr>
+              </thead>
+              <tbody id="mtf-tbody">
+                <tr><td colspan="10" class="muted">Sincronizando las 4 temporalidades desde Binance...</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="two-col">
+            <div>
+              <h3 id="open-pos-title" class="section-sub">Posiciones Abiertas en Tiempo Real (Monitoreo Tick-a-Tick)</h3>
+              <div tabindex="0" role="region" aria-labelledby="open-pos-title" class="table-wrapper">
+                <table id="open-pos-table">
+                  <caption class="sr-only">Posiciones abiertas con PnL en tiempo real</caption>
+                  <thead>
+                    <tr>
+                      <th>Par</th>
+                      <th>Lado</th>
+                      <th>Entrada → Vivo</th>
+                      <th>PnL Neto COP</th>
+                      <th>TP1 / TP2 / SL</th>
+                      <th>Acción</th>
+                    </tr>
+                  </thead>
+                  <tbody id="open-pos-tbody">
+                    <tr><td colspan="6" class="muted">Sin posiciones abiertas en este momento.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div>
+              <h3 id="closed-trades-title" class="section-sub">Historial Auditado de Operaciones Cerradas</h3>
+              <div tabindex="0" role="region" aria-labelledby="closed-trades-title" class="table-wrapper">
+                <table id="closed-trades-table">
+                  <caption class="sr-only">Operaciones cerradas auditadas</caption>
+                  <thead>
+                    <tr>
+                      <th>Par</th>
+                      <th>Lado</th>
+                      <th>Entrada → Salida</th>
+                      <th>PnL Neto COP</th>
+                      <th>%</th>
+                      <th>Estado</th>
+                    </tr>
+                  </thead>
+                  <tbody id="closed-trades-tbody">
+                    <tr><td colspan="6" class="muted">Aún no hay operaciones cerradas en vivo.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div class="events-box">
+            <h3>Bitácora de Producción en Tiempo Real (Cero Spam)</h3>
+            <ul id="events-list" class="events-list"></ul>
+          </div>
+        </div>
+      </div>
+
+      <!-- PANEL 2: CONSEJO DE LOS 8 MEJORES TRADERS DEL MUNDO & CEREBRO IA -->
+      <div role="tabpanel" id="panel-council" aria-labelledby="tab-council" hidden="until-found">
+        <div class="panel-card">
+          <div class="panel-header-row">
+            <div>
+              <h2>El Consejo de los 8 Mejores Traders del Mundo + Cerebro IA Dual</h2>
+              <p class="muted">Votación matemática en tiempo real de Paul Tudor Jones, Elder, Raschke, Connors, Dennis, Minervini/Weinstein, Jim Simons y Ed Thorp (1/4 Kelly) + ML Walk-Forward + Gemini 3.8 Flash.</p>
+            </div>
+            <div class="controls-inline">
+              <label class="field-inline">
+                Analizar cripto:
+                <select id="council-symbol-select">
+                  <option value="BTCUSDT">BTC/USDT</option>
+                  <option value="ETHUSDT">ETH/USDT</option>
+                  <option value="SOLUSDT">SOL/USDT</option>
+                  <option value="BNBUSDT">BNB/USDT</option>
+                  <option value="XRPUSDT">XRP/USDT</option>
+                  <option value="DOGEUSDT">DOGE/USDT</option>
+                  <option value="AVAXUSDT">AVAX/USDT</option>
+                  <option value="PAXGUSDT">PAXG/USDT (Oro)</option>
+                </select>
+              </label>
+              <button type="button" id="btn-ai-thesis" class="btn btn-primary">Generar Tesis Ejecutiva IA</button>
+            </div>
+          </div>
+
+          <div id="ai-thesis-box" class="winner-banner">
+            <div>
+              <span class="eyebrow" id="ai-source-badge">CEREBRO IA · ML WALK-FORWARD + GEMINI 3.8 FLASH</span>
+              <h3 id="ai-headline">Selecciona un activo o pulsa «Generar Tesis Ejecutiva IA»</h3>
+              <p id="ai-plan-text" class="muted">El modelo entrena una Regresión Logística L2 en vivo sobre velas cerradas sin sesgo de futuro y sintetiza las 4 temporalidades.</p>
+              <ul id="ai-drivers-list" class="guide-list"></ul>
+            </div>
+          </div>
+
+          <div id="legends-grid" class="legends-grid"></div>
+        </div>
+      </div>
+
+      <!-- PANEL 3: TORNEO WALK-FORWARD MULTI-TEMPORALIDAD -->
+      <div role="tabpanel" id="panel-tournament" aria-labelledby="tab-tournament" hidden="until-found">
+        <div class="panel-card">
+          <div class="panel-header-row">
+            <div>
+              <h2>Torneo Walk-Forward Multi-Temporalidad (5m · 15m · 30m · 1h)</h2>
+              <p class="muted">Prueba estrategias sobre 500 velas reales de Binance (60% entrenamiento / 40% prueba ciega Out-of-Sample) con Cosecha Parcial TP1 (60% + Break-Even) y comisiones reales.</p>
+            </div>
+            <div class="controls-inline">
+              <label class="field-inline">
+                Capital COP:
+                <input type="number" id="bt-capital" value="150000" min="25000" step="10000">
+              </label>
+              <label class="field-inline">
+                Temporalidad:
+                <select id="bt-interval">
+                  <option value="5m">5 minutos</option>
+                  <option value="15m" selected>15 minutos</option>
+                  <option value="30m">30 minutos</option>
+                  <option value="1h">1 hora</option>
+                </select>
+              </label>
+              <label class="field-inline">
+                Dirección:
+                <select id="bt-allow-short">
+                  <option value="true" selected>Bidireccional (LONG + SHORT)</option>
+                  <option value="false">Solo Spot (LONG)</option>
+                </select>
+              </label>
+              <button type="button" id="btn-run-tournament" class="btn btn-primary">Ejecutar Torneo Real</button>
+            </div>
+          </div>
+
+          <div id="tournament-winner-banner" class="winner-banner" hidden>
+            <div>
+              <span class="eyebrow">MEJOR ESTRATEGIA VERIFICADA OUT-OF-SAMPLE</span>
+              <h3 id="bt-winner-title">--</h3>
+              <p id="bt-winner-stats" class="muted">--</p>
+            </div>
+            <div class="inline-actions">
+              <button type="button" id="btn-apply-winner" class="btn btn-primary">Activar en Producción</button>
+              <a href="./api/export/trades.csv?source=backtest" class="btn btn-ghost">Descargar CSV</a>
+            </div>
+          </div>
+
+          <div class="chart-wrap">
+            <canvas id="equity-canvas" width="960" height="250" aria-label="Curva de crecimiento de capital en COP"></canvas>
+            <div id="equity-legend" class="chart-legend">Pulsa «Ejecutar Torneo Real» para auditar todas las estrategias en la temporalidad elegida.</div>
+          </div>
+
+          <h3 id="tournament-table-title" class="section-sub">Ranking Auditado (8 Activos × 7 Estrategias)</h3>
+          <div tabindex="0" role="region" aria-labelledby="tournament-table-title" class="table-wrapper">
+            <table id="tournament-table">
+              <caption class="sr-only">Resultados del torneo walk-forward</caption>
+              <thead>
+                <tr>
+                  <th>Par</th>
+                  <th>Estrategia</th>
+                  <th>Ops</th>
+                  <th>Win Rate</th>
+                  <th>Neto COP</th>
+                  <th>Retorno %</th>
+                  <th>Prueba Ciega %</th>
+                  <th>Profit Factor</th>
+                  <th>Max DD</th>
+                  <th>Veredicto</th>
+                </tr>
+              </thead>
+              <tbody id="tournament-tbody">
+                <tr><td colspan="10" class="muted">Pulsa «Ejecutar Torneo Real» para iniciar la auditoría.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- PANEL 4: ARBITRAJE TRIANGULAR & USDTCOP -->
+      <div role="tabpanel" id="panel-arbitrage" aria-labelledby="tab-arbitrage" hidden="until-found">
+        <div class="panel-card">
+          <div class="panel-header-row">
+            <div>
+              <h2>Arbitraje Triangular Real (20 Ciclos) & Prima Dólar Cripto Colombia</h2>
+              <p class="muted">Usa precios Bid/Ask reales del libro de Binance y descuenta las 3 comisiones de cada ciclo.</p>
+            </div>
+            <button type="button" id="btn-scan-arb" class="btn btn-primary">Escanear 20 Rutas</button>
+          </div>
+
+          <div class="arb-summary-grid">
+            <article class="card"><span class="label">USDT/COP Binance Spot</span><strong id="arb-usdtcop" class="value-lg">--</strong><span id="arb-trm-diff" class="sub">Comparando con TRM...</span></article>
+            <article class="card"><span class="label">Costo 3 Comisiones</span><strong id="arb-fees-3leg" class="value-lg">0.225%</strong><span class="sub">Descontado en cada ciclo</span></article>
+            <article class="card"><span class="label">Mejor Ruta Actual</span><strong id="arb-best-route" class="value-lg">--</strong><span id="arb-best-net" class="sub">Pulsa escanear</span></article>
+          </div>
+
+          <h3 id="arb-table-title" class="section-sub">Rutas Triangulares en Binance Spot</h3>
+          <div tabindex="0" role="region" aria-labelledby="arb-table-title" class="table-wrapper">
+            <table id="arb-table">
+              <caption class="sr-only">Rutas de arbitraje triangular</caption>
+              <thead>
+                <tr><th>Ruta</th><th>Patas Bid/Ask</th><th>Spread Bruto</th><th>3 Comisiones</th><th>Neto %</th><th>Neto COP</th><th>Estado</th></tr>
+              </thead>
+              <tbody id="arb-tbody"><tr><td colspan="7" class="muted">Pulsa «Escanear 20 Rutas».</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- PANEL 5: CALCULADORA COMISIONES COLOMBIA -->
+      <div role="tabpanel" id="panel-fees" aria-labelledby="tab-fees" hidden="until-found">
+        <div class="panel-card">
+          <h2>Calculadora Exacta de Comisiones, Break-Even y Tramos Binance Colombia</h2>
+          <form id="fee-form" class="form-grid">
+            <label>Capital en COP <input type="number" id="fee-capital" value="150000" min="20000" step="10000"></label>
+            <label>Movimiento (%) <input type="number" id="fee-move" value="2.0" step="0.25"></label>
+            <label>Nivel Comisión
+              <select id="fee-tier">
+                <option value="bnb_discount" selected>Con BNB (0.075%)</option>
+                <option value="standard">Estándar (0.10%)</option>
+                <option value="zero_maker">Maker Promo (0.00%)</option>
+              </select>
+            </label>
+            <label>Moneda inicial
+              <select id="fee-starts-cop">
+                <option value="false" selected>Ya tengo USDT</option>
+                <option value="true">Empiezo en COP</option>
+              </select>
+            </label>
+            <div class="form-actions"><button type="submit" class="btn btn-primary">Calcular Exacto</button></div>
+          </form>
+          <div id="fee-result-cards" class="arb-summary-grid"></div>
+          <h3 id="fee-table-title" class="section-sub">Impacto Neto en Pesos Colombianos</h3>
+          <div tabindex="0" role="region" aria-labelledby="fee-table-title" class="table-wrapper">
+            <table id="fee-table">
+              <caption class="sr-only">Comparativa de comisiones Colombia</caption>
+              <thead><tr><th>Movimiento</th><th>Tu Config</th><th>USDT 0.10%</th><th>USDT BNB 0.075%</th><th>Desde COP</th><th>Ahorro BNB</th></tr></thead>
+              <tbody id="fee-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- PANEL 6: PRODUCCIÓN, DINERO DE PRUEBA ↔ REAL, GEMINI IA & TELEGRAM -->
+      <div role="tabpanel" id="panel-prod" aria-labelledby="tab-prod" hidden="until-found">
+        <div class="panel-card">
+          <h2>Centro de Producción: Despliegue HTTPS, Dinero de Prueba ↔ Dinero Real y Gemini IA</h2>
+          <div class="winner-banner">
+            <div>
+              <span class="eyebrow">DESPLIEGUE DE PRODUCCIÓN ACTIVO</span>
+              <h3 id="prod-url-display">Sincronizando URL pública HTTPS...</h3>
+              <p id="prod-pin-display" class="muted">Protección remota activa mediante PIN de Producción.</p>
+            </div>
+            <div class="inline-actions">
+              <button type="button" id="btn-copy-url" class="btn btn-ghost">Copiar URL Pública</button>
+            </div>
+          </div>
+
+          <div class="two-col">
+            <form id="settings-form" class="card form-stack">
+              <h3>1. Modo de Operación (Prueba ↔ Dinero Real)</h3>
+              <label>
+                Entorno de Ejecución
+                <select id="set-mode">
+                  <option value="PAPER_PRO">PAPER_PRO — Producción en vivo con Dinero de Prueba (LONG + SHORT 1x)</option>
+                  <option value="COPILOT">COPILOT — Solo señales tiempo real y Telegram</option>
+                  <option value="TESTNET_SPOT">TESTNET_SPOT — Dinero de prueba oficial Binance Spot Testnet</option>
+                  <option value="TESTNET_FUTURES">TESTNET_FUTURES — Dinero de prueba oficial Binance Futures Testnet</option>
+                  <option value="LIVE_SPOT">LIVE_SPOT — Dinero REAL Binance Spot (Solo compras / Oro PAXG)</option>
+                  <option value="LIVE_FUTURES_1X">LIVE_FUTURES_1X — Dinero REAL Binance Futures 1x (LONG + SHORT)</option>
+                </select>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="set-auto-paper" checked>
+                Ejecutar automáticamente las señales confluentes en PAPER_PRO (Tiempo Real)
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="set-partial-tp1" checked>
+                Activar Cosecha Parcial TP1 (60% + Stop automático en Break-Even)
+              </label>
+              <div class="two-col-tight">
+                <label>Pérdida Máx. Diaria (%) <input type="number" id="set-max-daily" value="3.5" min="0.5" max="20" step="0.5"></label>
+                <label>Kill-Switch Drawdown (%) <input type="number" id="set-max-dd" value="10" min="2" max="40" step="1"></label>
+              </div>
+
+              <h3>2. Llaves Binance (Solo Lectura + Trading · SIN RETIROS)</h3>
+              <p class="warning-box"><strong>SEGURIDAD:</strong> Al activar dinero real en Binance, <strong>JAMÁS habilites el permiso de Retiros (Withdrawals)</strong>. Todo se guarda únicamente en <code>data/secrets.json</code> local.</p>
+              <label>Binance API Key <span id="masked-key-hint" class="muted"></span> <input type="text" id="set-binance-key" placeholder="API Key Binance (Spot o Testnet)" autocomplete="off"></label>
+              <label>Binance API Secret <input type="password" id="set-binance-secret" placeholder="API Secret" autocomplete="off"></label>
+
+              <h3>3. Google Gemini 3.8 Flash + Alertas Telegram Gratis</h3>
+              <label>Gemini API Key (opcional — activa <code>gemini-3.8-flash</code>) <span id="gemini-hint" class="muted"></span> <input type="password" id="set-gemini-key" placeholder="AIza..." autocomplete="off"></label>
+              <div class="two-col-tight">
+                <label>Telegram Bot Token <input type="password" id="set-tg-token" placeholder="123456:ABC..." autocomplete="off"></label>
+                <label>Telegram Chat ID <input type="text" id="set-tg-chat" placeholder="Ej: 987654321" autocomplete="off"></label>
+              </div>
+
+              <div class="inline-actions">
+                <button type="submit" class="btn btn-primary">Guardar en Producción</button>
+                <button type="button" id="btn-verify-binance" class="btn btn-ghost">Probar Binance</button>
+                <button type="button" id="btn-test-tg" class="btn btn-ghost">Probar Telegram</button>
+              </div>
+              <p id="settings-feedback" class="muted" aria-live="polite"></p>
+            </form>
+
+            <article class="card">
+              <h3>Arquitectura Lista para 24/7 (Local + Nube)</h3>
+              <ol class="roadmap-list">
+                <li><strong>Tiempo Real Sub-Segundo:</strong> WebSocket directo a <code>wss://stream.binance.com:9443</code> recibe cada tick Bid/Ask y vela 5m/15m/30m/1h y vigila TP1/Break-Even/SL en milisegundos.</li>
+                <li><strong>Dinero de Prueba en Producción:</strong> Ya está operando en <code>PAPER_PRO</code> con precios reales y comisiones descontadas. También puedes conectar <code>TESTNET_SPOT</code> o <code>TESTNET_FUTURES</code>.</li>
+                <li><strong>Activación con Dinero Real:</strong> Ingresa tus llaves de Binance sin permiso de retiro, pulsa <em>Probar Binance</em>, elige <code>LIVE_SPOT</code> o <code>LIVE_FUTURES_1X</code> (techo duro 1x-2x) y guarda.</li>
+                <li><strong>Despliegue Permanente:</strong> Incluye <code>Dockerfile</code>, <code>docker-compose.yml</code>, <code>render.yaml</code>, <code>railway.json</code> y <code>scripts/start-production.ps1</code> (supervisor + túnel HTTPS).</li>
+              </ol>
+            </article>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- DIÁLOGOS NATIVOS (modern-web-guidance: dialog) -->
+  <dialog id="panic-dialog" aria-labelledby="panic-title" closedby="any">
+    <h1 id="panic-title">¿Cerrar todas las posiciones a USDT ahora?</h1>
+    <p>Liquidará inmediatamente todas las posiciones LONG y SHORT abiertas al precio de mercado actual.</p>
+    <form method="dialog" class="dialog-actions">
+      <button type="submit" value="cancel" class="btn btn-ghost" autofocus>Cancelar</button>
+      <button type="submit" value="confirm" class="btn btn-danger">Sí, cerrar todo</button>
+    </form>
+  </dialog>
+
+  <dialog id="reset-dialog" aria-labelledby="reset-title" closedby="any">
+    <h1 id="reset-title">Configurar Capital Base (COP)</h1>
+    <p>Reinicia la cartera de prueba en producción con el monto en pesos colombianos que desees.</p>
+    <form method="dialog" class="form-stack">
+      <label>Capital Inicial (COP) <input type="number" id="reset-capital-input" value="150000" min="30000" step="10000" required></label>
+      <div class="dialog-actions">
+        <button type="submit" value="cancel" class="btn btn-ghost" autofocus>Cancelar</button>
+        <button type="submit" value="confirm" class="btn btn-primary">Reiniciar Cartera</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="pin-dialog" aria-labelledby="pin-title" closedby="any">
+    <h1 id="pin-title">Desbloquear Control Remoto (PIN de Producción)</h1>
+    <p>Cuando accedes desde el celular por la URL pública HTTPS, las órdenes y ajustes requieren tu PIN de 8 caracteres.</p>
+    <form method="dialog" class="form-stack">
+      <label>PIN de Producción <input type="password" id="pin-input" placeholder="Ej: A7K9P2QX" autocomplete="off" autofocus required></label>
+      <div class="dialog-actions">
+        <button type="submit" value="cancel" class="btn btn-ghost">Cancelar</button>
+        <button type="submit" value="confirm" class="btn btn-primary">Autorizar Sesión</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

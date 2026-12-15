@@ -1,0 +1,14 @@
+services:
+  pulso-quant-pro:
+    build: .
+    container_name: pulso-quant-pro-v3
+    restart: unless-stopped
+    ports:
+      - "3847:3847"
+    volumes:
+      - ./data:/app/data
+    environment:
+      - NODE_ENV=production
+      - PORT=3847
+      - HOST=0.0.0.0
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
