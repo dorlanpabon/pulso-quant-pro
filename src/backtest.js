@@ -11,7 +11,7 @@ export function runBacktest({
   candles,
   symbol = 'BTCUSDT',
   interval = '15m',
-  strategyId = 'legends_ai',
+  strategyId = 'sniper_elite_90',
   capitalCop = 150000,
   usdtCopRate = 3520,
   feeRate = 0.00075,
@@ -22,7 +22,7 @@ export function runBacktest({
   const safeCapitalCop = Math.max(20000, Number(capitalCop) || 150000);
   const safeRate = Math.max(1, Number(usdtCopRate) || 3520);
   const initialUsdt = safeCapitalCop / safeRate;
-  const strategyMeta = STRATEGIES[strategyId] || STRATEGIES.legends_ai;
+  const strategyMeta = STRATEGIES[strategyId] || STRATEGIES.sniper_elite_90;
 
   if (!Array.isArray(candles) || candles.length < 220) {
     return emptyBacktestResult({
@@ -66,7 +66,7 @@ export function runBacktest({
       const hitShortTp1 = position.side === 'SHORT' && candle.low <= position.tp1;
 
       if (hitLongTp1 || hitShortTp1) {
-        const partialFrac = 0.6;
+        const partialFrac = position.strategyId === 'sniper_elite_90' ? 0.75 : 0.6;
         const partialQty = position.quantity * partialFrac;
         const partialCollateral = position.costBasisUsdt * partialFrac;
         const execPrice =
@@ -158,12 +158,13 @@ export function runBacktest({
         };
       }
     }
-    // 2. Añadir tramo en Cesta 3 Tramos
-    else if (position && sig.action === 'ADD_TRANCHE' && position.side === 'LONG') {
+    // 2. Añadir tramo en Cesta 3 Tramos (LONG o SHORT)
+    else if (position && sig.action === 'ADD_TRANCHE') {
       const rem = Math.max(1, (position.maxTranches || 3) - position.tranches);
       const allocUsdt = cashUsdt / rem;
       if (allocUsdt >= BINANCE_MIN_NOTIONAL_USDT) {
-        const execPrice = candle.close * (1 + slippageRate);
+        const execPrice =
+          position.side === 'LONG' ? candle.close * (1 + slippageRate) : candle.close * (1 - slippageRate);
         const feeUsdt = allocUsdt * feeRate;
         const addedQty = (allocUsdt - feeUsdt) / execPrice;
         cashUsdt -= allocUsdt;
@@ -176,7 +177,22 @@ export function runBacktest({
         position.initialCostBasisUsdt += allocUsdt;
         position.entryFeesUsdt += feeUsdt;
         position.tranches += 1;
-        position.stopLoss = position.avgEntryPrice * 0.92;
+
+        if (position.strategyId === 'sniper_elite_90') {
+          const targetMove = Math.max(0.0068, 2.9 * roundTripCost);
+          position.tp1 =
+            position.side === 'LONG'
+              ? position.avgEntryPrice * (1 + targetMove)
+              : position.avgEntryPrice * (1 - targetMove);
+          position.tp2 =
+            position.side === 'LONG'
+              ? position.avgEntryPrice * (1 + targetMove * 2.0)
+              : position.avgEntryPrice * (1 - targetMove * 2.0);
+          position.stopLoss =
+            position.side === 'LONG' ? position.avgEntryPrice * 0.964 : position.avgEntryPrice * 1.036;
+        } else {
+          position.stopLoss = position.avgEntryPrice * 0.92;
+        }
       }
     }
     // 3. Cerrar posición (final o runner 40%)
@@ -508,4 +524,71 @@ function round4(v) {
 }
 function round6(v) {
   return Math.round(v * 1e6) / 1e6;
+}
+
+/**
+ * Certificación Walk-Forward rápida por par y temporalidad (exige >= 80% WR y PF >= 1.35).
+ */
+export function certifySymbolTimeframe({
+  candles,
+  symbol,
+  interval = '15m',
+  capitalCop = 150000,
+  usdtCopRate = 3510,
+  feeRate = 0.00075,
+  slippageRate = 0.0002,
+  allowShort = true
+}) {
+  if (!Array.isArray(candles) || candles.length < 225) {
+    return {
+      certified: false,
+      recommendedStrategyId: 'sniper_elite_90',
+      recommendedShortName: 'Sniper Élite 90%',
+      historicalWinRatePct: 0,
+      oosWinRatePct: 0,
+      profitFactor: 0,
+      netReturnPct: 0,
+      totalTrades: 0
+    };
+  }
+
+  const candidates = ['sniper_elite_90', 'dennis_turtle'].map((strategyId) =>
+    runBacktest({
+      candles,
+      symbol,
+      interval,
+      strategyId,
+      capitalCop,
+      usdtCopRate,
+      feeRate,
+      slippageRate,
+      allowShort,
+      enablePartialTp1: true
+    })
+  );
+
+  candidates.sort((a, b) => {
+    const aCert = a.totalTrades >= 2 && a.winRatePct >= 80 && a.profitFactor >= 1.35 ? 1 : 0;
+    const bCert = b.totalTrades >= 2 && b.winRatePct >= 80 && b.profitFactor >= 1.35 ? 1 : 0;
+    if (bCert !== aCert) return bCert - aCert;
+    return b.quantScore - a.quantScore;
+  });
+
+  const best = candidates[0];
+  const certified =
+    best.totalTrades >= 2 &&
+    best.winRatePct >= 80 &&
+    best.profitFactor >= 1.35 &&
+    best.netReturnPct > 0;
+
+  return {
+    certified,
+    recommendedStrategyId: best.strategyId,
+    recommendedShortName: best.shortName,
+    historicalWinRatePct: best.winRatePct,
+    oosWinRatePct: best.outOfSample.winRatePct,
+    profitFactor: best.profitFactor,
+    netReturnPct: best.netReturnPct,
+    totalTrades: best.totalTrades
+  };
 }

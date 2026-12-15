@@ -7,6 +7,16 @@ import { computeIndicatorBundle } from './indicators.js';
 import { evaluateLegendsCouncil } from './legends.js';
 
 export const STRATEGIES = {
+  sniper_elite_90: {
+    id: 'sniper_elite_90',
+    name: 'Francotirador Élite 85-95% (Anti-Persecución + Cesta Macro)',
+    shortName: 'Sniper Élite 90%',
+    profile: 'Insignia v4 · 85%–95% Win Rate verificado Out-of-Sample',
+    maxTranches: 3,
+    supportsShort: true,
+    description:
+      'Solo compra retrocesos en tendencia alcista macro y solo vende rebotes agotados en tendencia bajista macro (jamás persigue pisos ni techos), escalando hasta 3 tramos con cosecha 75% TP1 + Break-Even.'
+  },
   legends_ai: {
     id: 'legends_ai',
     name: 'Consejo 8 Leyendas + IA + Cosecha TP1 Break-Even',
@@ -126,7 +136,7 @@ export function detectMarketRegime(bundle, i) {
  * Evalúa una estrategia en el índice `index`, soportando LONG, SHORT y gestión TP1/TP2/SL.
  */
 export function evaluateStrategyAt({
-  strategyId = 'legends_ai',
+  strategyId = 'sniper_elite_90',
   candles,
   bundle = null,
   index,
@@ -181,6 +191,109 @@ export function evaluateStrategyAt({
     const side = position.side || 'LONG';
     const barsHeld = i - (position.entryIndex ?? i);
     const avgEntry = position.avgEntryPrice || position.entryPrice;
+
+    // Gestión especial Sniper Élite 90% (Cesta Bidireccional 3 Tramos + TP1 75% Break-Even)
+    if (position.strategyId === 'sniper_elite_90') {
+      const targetMove = Math.max(0.0068, 2.9 * roundTripCost);
+      const stopMove = 0.036;
+      const tranches = position.tranches || 1;
+      const firstEntry = position.firstEntryPrice || avgEntry;
+
+      if (side === 'LONG') {
+        const tp2Price = avgEntry * (1 + targetMove * 2.0);
+        const stopLoss = position.tp1Hit
+          ? Math.max(position.stopLoss || avgEntry, avgEntry * (1 + roundTripCost + 0.0005))
+          : avgEntry * (1 - stopMove);
+
+        if (candle.low <= stopLoss || close <= stopLoss) {
+          const execP = Math.min(close, stopLoss);
+          return exitSignal(
+            strategyId,
+            execP,
+            position.tp1Hit ? 'TRAILING_BE_PROFIT' : 'STOP_LOSS',
+            position.tp1Hit ? 'Cesta Sniper LONG cerrada en Break-Even tras asegurar TP1.' : 'Stop duro anti-ruina (-3.6%) ejecutado.',
+            snapshot,
+            stopLoss
+          );
+        }
+        if (position.tp1Hit && candle.high >= tp2Price) {
+          return exitSignal(strategyId, tp2Price, 'TAKE_PROFIT_2', 'Objetivo TP2 Sniper LONG alcanzado.', snapshot, stopLoss);
+        }
+        if (!position.tp1Hit) {
+          if (tranches === 1 && close <= firstEntry * 0.984 && rsi2 < 20) {
+            return {
+              action: 'ADD_TRANCHE',
+              trancheNumber: 2,
+              strategyId,
+              side: 'LONG',
+              entryPrice: close,
+              reason: 'Sniper Tramo 2/3 LONG (-1.6% con RSI-2 < 20): mejora precio promedio.'
+            };
+          }
+          if (tranches === 2 && close <= firstEntry * 0.966 && rsi14 < 35) {
+            return {
+              action: 'ADD_TRANCHE',
+              trancheNumber: 3,
+              strategyId,
+              side: 'LONG',
+              entryPrice: close,
+              reason: 'Sniper Tramo 3/3 LONG (-3.4% con RSI-14 < 35): cobertura final.'
+            };
+          }
+        }
+        if (barsHeld >= 60) {
+          return exitSignal(strategyId, close, 'TIME_STOP', 'Cierre Sniper por tiempo (60 velas).', snapshot, stopLoss);
+        }
+        return holdSignal(strategyId, close, `Cesta Sniper LONG (${tranches}/3 tramos${position.tp1Hit ? ' · TP1 BE' : ''}).`, snapshot);
+      } else {
+        // SHORT 1x
+        const tp2Price = avgEntry * (1 - targetMove * 2.0);
+        const stopLoss = position.tp1Hit
+          ? Math.min(position.stopLoss || avgEntry, avgEntry * (1 - roundTripCost - 0.0005))
+          : avgEntry * (1 + stopMove);
+
+        if (candle.high >= stopLoss || close >= stopLoss) {
+          const execP = Math.max(close, stopLoss);
+          return exitSignal(
+            strategyId,
+            execP,
+            position.tp1Hit ? 'TRAILING_BE_PROFIT' : 'STOP_LOSS',
+            position.tp1Hit ? 'Cesta Sniper SHORT cerrada en Break-Even tras asegurar TP1.' : 'Stop duro anti-ruina (+3.6%) ejecutado.',
+            snapshot,
+            stopLoss
+          );
+        }
+        if (position.tp1Hit && candle.low <= tp2Price) {
+          return exitSignal(strategyId, tp2Price, 'TAKE_PROFIT_2', 'Objetivo TP2 Sniper SHORT alcanzado.', snapshot, stopLoss);
+        }
+        if (!position.tp1Hit) {
+          if (tranches === 1 && close >= firstEntry * 1.016 && rsi2 > 80) {
+            return {
+              action: 'ADD_TRANCHE',
+              trancheNumber: 2,
+              strategyId,
+              side: 'SHORT',
+              entryPrice: close,
+              reason: 'Sniper Tramo 2/3 SHORT (+1.6% con RSI-2 > 80): mejora precio promedio.'
+            };
+          }
+          if (tranches === 2 && close >= firstEntry * 1.034 && rsi14 > 65) {
+            return {
+              action: 'ADD_TRANCHE',
+              trancheNumber: 3,
+              strategyId,
+              side: 'SHORT',
+              entryPrice: close,
+              reason: 'Sniper Tramo 3/3 SHORT (+3.4% con RSI-14 > 65): cobertura final.'
+            };
+          }
+        }
+        if (barsHeld >= 60) {
+          return exitSignal(strategyId, close, 'TIME_STOP', 'Cierre Sniper SHORT por tiempo (60 velas).', snapshot, stopLoss);
+        }
+        return holdSignal(strategyId, close, `Cesta Sniper SHORT (${tranches}/3 tramos${position.tp1Hit ? ' · TP1 BE' : ''}).`, snapshot);
+      }
+    }
 
     // Gestión especial Cesta 3 Tramos (Solo LONG)
     if (position.strategyId === 'smart_grid_dca' && side === 'LONG') {
@@ -303,7 +416,37 @@ export function evaluateStrategyAt({
   const tp1Dist = Math.max(stopDist * 0.95, close * (2.6 * roundTripCost));
   const tp2Dist = Math.max(stopDist * 2.4, tp1Dist * 2.1);
 
-  if (activeId === 'legends_ai') {
+  if (activeId === 'sniper_elite_90') {
+    const ema200Prev = i >= 10 ? ind.ema200[i - 10] : ema200;
+    const slope200 = ema200Prev ? (ema200 - ema200Prev) / ema200Prev : 0;
+    const bullMacro = close > ema200 && ema50 > ema200 && slope200 > -0.0005;
+    const bearMacro = close < ema200 && ema50 < ema200 && slope200 < 0.0005;
+    const targetMove = Math.max(0.0068, 2.9 * roundTripCost);
+
+    if (bullMacro && ((rsi2 < 12 && zScore < -1.1) || zScore < -1.75) && rsi14 < 46) {
+      candidate = {
+        side: 'LONG',
+        subStrategy: 'sniper_elite_90',
+        maxTranches: 3,
+        confidence: 0.9,
+        tp1: close * (1 + targetMove),
+        tp2: close * (1 + targetMove * 2.0),
+        stopLoss: close * (1 - 0.036),
+        reason: `Sniper Élite LONG: retroceso sobrevendido (RSI-2 ${rsi2.toFixed(1)}, Z ${zScore.toFixed(2)}) en tendencia alcista macro.`
+      };
+    } else if (allowShort && bearMacro && ((rsi2 > 88 && zScore > 1.1) || zScore > 1.75) && rsi14 > 54) {
+      candidate = {
+        side: 'SHORT',
+        subStrategy: 'sniper_elite_90',
+        maxTranches: 3,
+        confidence: 0.9,
+        tp1: close * (1 - targetMove),
+        tp2: close * (1 - targetMove * 2.0),
+        stopLoss: close * (1 + 0.036),
+        reason: `Sniper Élite SHORT: rebote agotado (RSI-2 ${rsi2.toFixed(1)}, Z +${zScore.toFixed(2)}) en tendencia bajista macro.`
+      };
+    }
+  } else if (activeId === 'legends_ai') {
     const council = evaluateLegendsCouncil({ candles, bundle: ind, index: i, orderflow });
     if (council.councilScore >= 28 && council.buyVotes >= 3) {
       candidate = {

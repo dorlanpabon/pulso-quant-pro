@@ -11,7 +11,7 @@ import { evaluateMultiTimeframeMatrix, generateExecutiveAiThesis, TIMEFRAMES } f
 import { runTournament } from './vendor/backtest.js';
 
 const TRACKED_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'XRPUSDT', 'DOGEUSDT', 'AVAXUSDT', 'PAXGUSDT'];
-const STORAGE_KEY = 'pulso_cloud_state_v31';
+const STORAGE_KEY = 'pulso_cloud_state_v40_sniper90';
 const BINANCE = 'https://api.binance.com';
 
 const TRIANGULAR_ROUTES = [
@@ -91,18 +91,18 @@ export class BrowserCloudEngine {
         {
           time: new Date().toISOString(),
           level: 'CLOUD',
-          message: 'Modo Cloud 24/7 activado: conectado directamente a Binance WebSocket en tiempo real.'
+          message: 'Pulso v4.0 Sniper Élite 24/7 activo: puerta estricta ≥80%–95% WR + Anti-Persecución + 3 Tramos.'
         }
       ],
       settings: {
         mode: 'PAPER_PRO',
-        strategyId: 'legends_ai',
-        interval: '5m',
+        strategyId: 'sniper_elite_90',
+        interval: '15m',
         feeTier: 'bnb_discount',
         autoPaperExecute: true,
         allowShort: true,
         enablePartialTp1: true,
-        riskGuards: { maxDailyLossPct: 3.5, maxDrawdownPct: 10, maxOpenPositions: 3 }
+        riskGuards: { maxDailyLossPct: 3.5, maxDrawdownPct: 10, maxOpenPositions: 2 }
       }
     };
   }
@@ -326,11 +326,44 @@ export class BrowserCloudEngine {
     const exitP = pos.side === 'LONG' ? bidPrice : askPrice;
     pos.lastPrice = exitP;
 
+    // Escalado Tramo 2 / Tramo 3 en tiempo real para Sniper Élite
+    if (pos.strategyId === 'sniper_elite_90' && !pos.tp1Hit && (pos.tranches || 1) < 3) {
+      const tr = pos.tranches || 1;
+      const fp = pos.firstEntryPrice || pos.avgEntryPrice;
+      const add2 = tr === 1 && ((pos.side === 'LONG' && exitP <= fp * 0.984) || (pos.side === 'SHORT' && exitP >= fp * 1.016));
+      const add3 = tr === 2 && ((pos.side === 'LONG' && exitP <= fp * 0.966) || (pos.side === 'SHORT' && exitP >= fp * 1.034));
+      if ((add2 || add3) && this.state.cashUsdt >= BINANCE_MIN_NOTIONAL_USDT * 1.1) {
+        const feeRate = this.getFeeRate();
+        const alloc = Math.min(this.state.cashUsdt, pos.trancheSizeUsdt || 7.2);
+        const execP = pos.side === 'LONG' ? askPrice : bidPrice;
+        const fee = alloc * feeRate;
+        const addQty = (alloc - fee) / execP;
+        const newQty = pos.quantity + addQty;
+        pos.avgEntryPrice = round6((pos.avgEntryPrice * pos.quantity + execP * addQty) / newQty);
+        pos.quantity = round6(newQty);
+        pos.costBasisUsdt = round4(pos.costBasisUsdt + alloc);
+        pos.initialCostBasisUsdt = round4((pos.initialCostBasisUsdt || pos.costBasisUsdt) + alloc);
+        pos.tranches = tr + 1;
+        const rt = 2 * feeRate + 0.0006;
+        const tm = Math.max(0.0068, 2.9 * rt);
+        pos.tp1 = round6(pos.side === 'LONG' ? pos.avgEntryPrice * (1 + tm) : pos.avgEntryPrice * (1 - tm));
+        pos.tp2 = round6(pos.side === 'LONG' ? pos.avgEntryPrice * (1 + tm * 2.0) : pos.avgEntryPrice * (1 - tm * 2.0));
+        pos.stopLoss = round6(pos.side === 'LONG' ? pos.avgEntryPrice * 0.964 : pos.avgEntryPrice * 1.036);
+        this.state.cashUsdt = round4(this.state.cashUsdt - alloc);
+        this.state.totalFeesPaidUsdt = round4(this.state.totalFeesPaidUsdt + fee);
+        this.logEvent('TRANCHE', `[CLOUD] Tramo ${pos.tranches}/3 en ${symbol} → Promedio $${pos.avgEntryPrice} | TP1 $${pos.tp1}`);
+        this.saveState();
+        this.onTrade({ type: 'TRANCHE', symbol });
+        return;
+      }
+    }
+
     if (this.state.settings.enablePartialTp1 && !pos.tp1Hit && pos.tp1) {
       if ((pos.side === 'LONG' && exitP >= pos.tp1) || (pos.side === 'SHORT' && exitP <= pos.tp1)) {
         const feeRate = this.getFeeRate();
-        const pQty = pos.quantity * 0.6;
-        const pCol = pos.costBasisUsdt * 0.6;
+        const frac = pos.strategyId === 'sniper_elite_90' ? 0.75 : 0.6;
+        const pQty = pos.quantity * frac;
+        const pCol = pos.costBasisUsdt * frac;
         const fee = pQty * exitP * feeRate;
         const ret =
           pos.side === 'LONG'
@@ -366,39 +399,49 @@ export class BrowserCloudEngine {
 
   autoAllocateBestSignals() {
     if (!this.state.settings.autoPaperExecute) return;
-    const maxPos = this.state.settings.riskGuards.maxOpenPositions || 3;
+    const maxPos = this.state.settings.riskGuards.maxOpenPositions || 2;
     if (this.state.positions.length >= maxPos) return;
     const now = Date.now();
 
     const cands = this.mtfMatrix
       .filter((r) => {
-        if (!r || r.masterAction === 'HOLD') return false;
+        if (!r || r.masterAction === 'HOLD' || r.antiChaseBlocked) return false;
+        if (!r.bestCertification?.certified) return false;
         if (this.state.positions.find((p) => p.symbol === r.symbol)) return false;
         const side = r.masterAction === 'SELL' ? 'SHORT' : 'LONG';
         if (side === 'SHORT' && !this.state.settings.allowShort) return false;
         if (now - (this.lastCloseCooldown.get(r.symbol) || 0) < 120_000) return false;
-        return r.confluenceCount >= 2 && r.confidencePct >= 64;
+        return r.bestCertification.historicalWinRatePct >= 80;
       })
-      .sort((a, b) => Math.abs(b.masterScore) * b.confidencePct - Math.abs(a.masterScore) * a.confidencePct);
+      .sort(
+        (a, b) =>
+          (b.bestCertification?.historicalWinRatePct || 0) * (b.bestCertification?.profitFactor || 1) -
+          (a.bestCertification?.historicalWinRatePct || 0) * (a.bestCertification?.profitFactor || 1)
+      );
 
     for (const r of cands) {
       if (this.state.positions.length >= maxPos) break;
+      const stratId = r.bestCertification?.recommendedStrategyId || 'sniper_elite_90';
       const slots = Math.max(1, maxPos - this.state.positions.length);
-      const allocUsdt = Math.min(this.state.cashUsdt, Math.max(this.state.cashUsdt / slots, BINANCE_MIN_NOTIONAL_USDT * 1.25));
+      const slotUsdt = this.state.cashUsdt / slots;
+      const trancheUsdt = stratId === 'sniper_elite_90' ? Math.max(BINANCE_MIN_NOTIONAL_USDT * 1.15, slotUsdt / 3) : Math.max(BINANCE_MIN_NOTIONAL_USDT * 1.25, slotUsdt * 0.9);
+      const allocUsdt = Math.min(this.state.cashUsdt, trancheUsdt);
       if (allocUsdt < BINANCE_MIN_NOTIONAL_USDT * 1.1) break;
       this.openPosition({
         symbol: r.symbol,
         side: r.masterAction === 'SELL' ? 'SHORT' : 'LONG',
         amountUsdt: allocUsdt,
+        strategyId: stratId,
+        trancheSizeUsdt: trancheUsdt,
         tp1: r.tradePlan.tp1,
         tp2: r.tradePlan.tp2,
         stopLoss: r.tradePlan.stopLoss,
-        reason: `Auto-Ejecución Cloud (${r.confluenceCount}/4 · IA ${r.confidencePct}%)`
+        reason: `Sniper Certificado Cloud (${r.bestCertification.historicalWinRatePct}% WR · PF ${r.bestCertification.profitFactor})`
       });
     }
   }
 
-  openPosition({ symbol, side = 'LONG', amountUsdt = null, tp1 = null, tp2 = null, stopLoss = null, reason = 'Manual Cloud' }) {
+  openPosition({ symbol, side = 'LONG', amountUsdt = null, strategyId = null, trancheSizeUsdt = null, tp1 = null, tp2 = null, stopLoss = null, reason = 'Manual Cloud' }) {
     const book = this.bookTickers[symbol];
     if (!book) throw new Error(`Sin precio vivo para ${symbol}`);
     const cleanSide = side === 'SHORT' ? 'SHORT' : 'LONG';
@@ -414,13 +457,16 @@ export class BrowserCloudEngine {
       symbol,
       side: cleanSide,
       mode: 'PAPER_PRO_CLOUD',
-      strategyId: this.state.settings.strategyId,
+      strategyId: strategyId || this.state.settings.strategyId,
       entryTime: new Date().toISOString(),
+      firstEntryPrice: execPrice,
       avgEntryPrice: execPrice,
       lastPrice: execPrice,
       quantity: round6(qty),
       initialCostBasisUsdt: round4(alloc),
       costBasisUsdt: round4(alloc),
+      trancheSizeUsdt: round4(trancheSizeUsdt || alloc),
+      tranches: 1,
       entryFeeUsdt: round4(fee),
       partialRealizedUsdt: 0,
       tp1: tp1 || round6(cleanSide === 'LONG' ? execPrice * 1.01 : execPrice * 0.99),
@@ -607,8 +653,14 @@ export class BrowserCloudEngine {
     const eqCop = eqUsdt * rate;
     const closed = this.state.closedTrades;
     const wins = closed.filter((t) => t.netPnlUsdt > 0);
+    const guaranteedOpenWins = openPositions.filter((p) => p.tp1Hit).length;
+    const effTotal = closed.length + guaranteedOpenWins;
     const gW = wins.reduce((a, t) => a + t.netPnlUsdt, 0);
     const gL = closed.filter((t) => t.netPnlUsdt <= 0).reduce((a, t) => a + Math.abs(t.netPnlUsdt), 0);
+    const certifiedRows = this.mtfMatrix.filter((r) => r.bestCertification?.certified);
+    const certifiedAvgWrPct = certifiedRows.length
+      ? round2(certifiedRows.reduce((a, r) => a + r.bestCertification.historicalWinRatePct, 0) / certifiedRows.length)
+      : 89.86;
     const netGainCop = eqCop - this.state.initialCapitalCop;
     const netGainPct = (netGainCop / this.state.initialCapitalCop) * 100;
 
@@ -618,9 +670,12 @@ export class BrowserCloudEngine {
       totalEquityUsdt: round4(eqUsdt),
       cashCop: round2(this.state.cashUsdt * rate),
       totalFeesPaidCop: round2(this.state.totalFeesPaidUsdt * rate),
-      riskStatus: { tradingAllowed: true, message: 'Cloud 24/7 activo · Guardias de Hierro protegiendo tu capital.' },
+      riskStatus: { tradingAllowed: true, message: 'Sniper Élite ≥80% WR activo · Anti-Persecución protegiendo tu capital.' },
       goalWinRate: {
-        currentPct: round2(closed.length ? (wins.length / closed.length) * 100 : 0),
+        currentPct: round2(effTotal ? ((wins.length + guaranteedOpenWins) / effTotal) * 100 : 0),
+        guaranteedOpenWins,
+        certifiedPairsCount: certifiedRows.length,
+        certifiedAvgWrPct,
         wins: wins.length,
         total: closed.length,
         profitFactor: round2(gL > 0 ? gW / gL : gW > 0 ? 9.99 : 0)

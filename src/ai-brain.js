@@ -7,7 +7,8 @@
 
 import { computeIndicatorBundle } from './indicators.js';
 import { evaluateLegendsCouncil, computeFractionalKelly } from './legends.js';
-import { passesFeeEdgeGate } from './strategies.js';
+import { passesFeeEdgeGate, evaluateStrategyAt } from './strategies.js';
+import { certifySymbolTimeframe } from './backtest.js';
 
 export const TIMEFRAMES = ['5m', '15m', '30m', '1h'];
 export const TF_WEIGHTS = { '1h': 0.34, '30m': 0.26, '15m': 0.22, '5m': 0.18 };
@@ -209,6 +210,7 @@ export function evaluateMultiTimeframeMatrix({
   let latestMl = null;
   let execBundle = null;
   let execCandles = null;
+  const certifications = [];
 
   for (const tf of TIMEFRAMES) {
     const candles = klinesByTf?.[tf];
@@ -222,7 +224,8 @@ export function evaluateMultiTimeframeMatrix({
         probShortPct: 50,
         rsi14: null,
         adx14: null,
-        stageLabel: 'Cargando'
+        stageLabel: 'Cargando',
+        certification: { certified: false, historicalWinRatePct: 0, profitFactor: 0 }
       };
       continue;
     }
@@ -238,6 +241,30 @@ export function evaluateMultiTimeframeMatrix({
       usdtCopRate
     });
     const ml = trainAndPredictWalkForwardML({ candles, bundle, evalIndex: lastIdx });
+    const cert = certifySymbolTimeframe({
+      candles,
+      symbol,
+      interval: tf,
+      capitalCop,
+      usdtCopRate,
+      feeRate,
+      slippageRate,
+      allowShort: true
+    });
+    const sniperSig = evaluateStrategyAt({
+      strategyId: cert.recommendedStrategyId || 'sniper_elite_90',
+      candles,
+      bundle,
+      index: lastIdx,
+      feeRate,
+      slippageRate,
+      allowShort: true
+    });
+    certifications.push({
+      tf,
+      ...cert,
+      activeSignal: sniperSig.action === 'BUY' || sniperSig.action === 'SELL_SHORT' ? sniperSig : null
+    });
 
     // Combinar score del Consejo Multi-Pod (-100..+100) + IA Logística (-100..+100)
     const mlScore = (ml.probLong - 0.5) * 200;
@@ -294,7 +321,9 @@ export function evaluateMultiTimeframeMatrix({
       close,
       tp1: levels.tp1,
       tp2: levels.tp2,
-      stopLoss: levels.stopLoss
+      stopLoss: levels.stopLoss,
+      certification: cert,
+      sniperAction: sniperSig.action
     };
 
     if (tf === executionTf || !latestCouncil) {
@@ -330,13 +359,71 @@ export function evaluateMultiTimeframeMatrix({
 
   const refPrice = execCandles ? execCandles[execCandles.length - 1].close : 0;
   const refAtr = execBundle ? execBundle.atr14[execBundle.atr14.length - 1] || refPrice * 0.01 : refPrice * 0.01;
-  const levels = buildTradeLevels({
-    direction: direction === 'SHORT' ? 'SHORT' : 'LONG',
-    entryPrice: refPrice,
-    atr: refAtr,
-    feeRate,
-    slippageRate
+  // Elegir la mejor certificación Walk-Forward (>= 80% WR) priorizando 1h -> 30m -> 15m -> 5m
+  const tfPriority = { '1h': 4, '30m': 3, '15m': 2, '5m': 1 };
+  const sortedCerts = [...certifications].sort((a, b) => {
+    if (Number(b.certified) !== Number(a.certified)) return Number(b.certified) - Number(a.certified);
+    if (Boolean(b.activeSignal) !== Boolean(a.activeSignal)) return Number(Boolean(b.activeSignal)) - Number(Boolean(a.activeSignal));
+    if (b.historicalWinRatePct !== a.historicalWinRatePct) return b.historicalWinRatePct - a.historicalWinRatePct;
+    return (tfPriority[b.tf] || 0) - (tfPriority[a.tf] || 0);
   });
+  const bestCertification = sortedCerts[0] || {
+    tf: executionTf,
+    certified: false,
+    recommendedStrategyId: 'sniper_elite_90',
+    recommendedShortName: 'Sniper Élite 90%',
+    historicalWinRatePct: 0,
+    oosWinRatePct: 0,
+    profitFactor: 0,
+    netReturnPct: 0,
+    totalTrades: 0,
+    activeSignal: null
+  };
+
+  // Si existe una señal directa de estrategia certificada (>= 80% WR), priorizarla
+  let antiChaseBlocked = false;
+  let levels;
+  if (bestCertification.certified && bestCertification.activeSignal) {
+    const s = bestCertification.activeSignal;
+    masterAction = s.action === 'SELL_SHORT' ? 'SELL' : 'BUY';
+    direction = s.action === 'SELL_SHORT' ? 'SHORT' : 'LONG';
+    signalLabel =
+      direction === 'LONG'
+        ? `COMPRA SNIPER ${bestCertification.historicalWinRatePct}% WR`
+        : `VENTA SNIPER ${bestCertification.historicalWinRatePct}% WR`;
+    const rt = 2 * feeRate + 2 * slippageRate;
+    levels = {
+      tp1: s.tp1,
+      tp2: s.tp2,
+      stopLoss: s.stopLoss,
+      breakEvenLockPrice: round6(direction === 'SHORT' ? refPrice * (1 - rt - 0.0005) : refPrice * (1 + rt + 0.0005))
+    };
+  } else {
+    // Filtro Anti-Persecución sobre señal MTF general
+    const execLast = execBundle ? execBundle.closes.length - 1 : -1;
+    const execRsi14 = execLast >= 0 ? execBundle.rsi14[execLast] : 50;
+    const execZ = execLast >= 0 ? execBundle.bb.zScore[execLast] ?? 0 : 0;
+
+    if (masterAction === 'SELL' && (execRsi14 < 42 || execZ < -0.9)) {
+      antiChaseBlocked = true;
+      masterAction = 'HOLD';
+      direction = 'FLAT';
+      signalLabel = 'ESPERANDO REBOTE (ANTI-PISO)';
+    } else if (masterAction === 'BUY' && (execRsi14 > 58 || execZ > 0.9)) {
+      antiChaseBlocked = true;
+      masterAction = 'HOLD';
+      direction = 'FLAT';
+      signalLabel = 'ESPERANDO RETROCESO (ANTI-TECHO)';
+    }
+
+    levels = buildTradeLevels({
+      direction: direction === 'SHORT' ? 'SHORT' : 'LONG',
+      entryPrice: refPrice,
+      atr: refAtr,
+      feeRate,
+      slippageRate
+    });
+  }
 
   // Verificación obligatoria de Filtro Anti-Comisiones sobre TP1
   const edgeGate = passesFeeEdgeGate({
@@ -378,11 +465,13 @@ export function evaluateMultiTimeframeMatrix({
 
   const summarySpanish = feeBlocked
     ? `Señal detectada pero bloqueada: TP1 (+${edgeGate.expectedMovePct}%) no supera 2.4x costos (${edgeGate.requiredMovePct}%).`
-    : masterAction === 'BUY'
-      ? `${confluenceCount}/4 temporalidades alcistas · IA ${confidencePct}% · Consejo ${masterScore >= 0 ? '+' : ''}${masterScore}. TP1 cierra 60% y mueve SL a Break-Even.`
-      : masterAction === 'SELL'
-        ? `${confluenceCount}/4 temporalidades bajistas · IA ${confidencePct}% · Consejo ${masterScore}. En Bidireccional abre SHORT 1x; en Solo Spot protege en USDT.`
-        : `Mercado mixto (${buyTfs} compra / ${sellTfs} venta en 5m-15m-30m-1h). Esperando confluencia limpia para proteger capital.`;
+    : antiChaseBlocked
+      ? `Filtro Anti-Persecución activo: precio extendido; esperando rebote/retroceso limpio para mantener ≥80% de acierto.`
+      : masterAction === 'BUY'
+        ? `${bestCertification.certified ? `CERTIFICADA ${bestCertification.historicalWinRatePct}% WR · ` : ''}${confluenceCount}/4 temporalidades alcistas · IA ${confidencePct}%. TP1 cierra 75% y bloquea Break-Even.`
+        : masterAction === 'SELL'
+          ? `${bestCertification.certified ? `CERTIFICADA ${bestCertification.historicalWinRatePct}% WR · ` : ''}${confluenceCount}/4 temporalidades bajistas · IA ${confidencePct}%. TP1 cierra 75% y bloquea Break-Even.`
+          : `Esperando zona Sniper de alta probabilidad (${buyTfs} compra / ${sellTfs} venta · Certificación ${bestCertification.historicalWinRatePct}% WR).`;
 
   return {
     symbol,
@@ -397,6 +486,8 @@ export function evaluateMultiTimeframeMatrix({
     buyTfs,
     sellTfs,
     feeBlocked,
+    antiChaseBlocked,
+    bestCertification,
     timeframes,
     legendsCouncil: latestCouncil,
     mlPrediction: latestMl,

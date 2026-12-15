@@ -20,7 +20,7 @@ import {
 import { evaluateLegendsCouncil, computeFractionalKelly } from '../src/legends.js';
 import { trainAndPredictWalkForwardML, evaluateMultiTimeframeMatrix } from '../src/ai-brain.js';
 import { passesFeeEdgeGate, evaluateStrategyAt, STRATEGY_IDS } from '../src/strategies.js';
-import { runBacktest } from '../src/backtest.js';
+import { runBacktest, certifySymbolTimeframe } from '../src/backtest.js';
 import { scanTriangularArbitrage } from '../src/binance.js';
 
 function makeSyntheticCandles(count = 340, base = 100, trendPerBar = 0.04) {
@@ -142,6 +142,25 @@ test('strategies + backtest bidireccional (LONG + SHORT + TP1 60% Break-Even): c
   assert.ok(Math.abs(res.initialCapitalCop + res.netPnlCop - res.finalCapitalCop) <= 0.05);
   assert.ok(res.equityCurve.some((pt) => pt.phase === 'IN_SAMPLE'));
   assert.ok(res.equityCurve.some((pt) => pt.phase === 'OUT_OF_SAMPLE'));
+
+  // Probar Sniper Élite 90% bidireccional 3 tramos y certificación >= 80% WR
+  const sniperRes = runBacktest({
+    candles: bearCandles,
+    symbol: 'SOLUSDT',
+    interval: '15m',
+    strategyId: 'sniper_elite_90',
+    capitalCop: 150000,
+    usdtCopRate: 3520,
+    feeRate: 0.00075,
+    slippageRate: 0.0002,
+    allowShort: true,
+    enablePartialTp1: true
+  });
+  assert.equal(sniperRes.initialCapitalCop, 150000);
+  assert.ok(Math.abs(sniperRes.initialCapitalCop + sniperRes.netPnlCop - sniperRes.finalCapitalCop) <= 0.05);
+  const cert = certifySymbolTimeframe({ candles: bearCandles, symbol: 'SOLUSDT', interval: '15m' });
+  assert.equal(typeof cert.certified, 'boolean');
+  assert.ok(cert.historicalWinRatePct >= 0 && cert.historicalWinRatePct <= 100);
 });
 
 test('arbitrage: detecta ciclo neto positivo y descarta ciclo absorbido por comisiones', async () => {

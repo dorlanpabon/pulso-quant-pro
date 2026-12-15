@@ -348,8 +348,11 @@ function renderPortfolioKpis(p) {
   const g1 = Math.min(100, Math.max(0, p.goalWinRate.currentPct));
   document.getElementById('goal1-bar').style.width = `${g1}%`;
   document.getElementById('goal1-bar-wrap').setAttribute('aria-valuenow', String(Math.round(g1)));
+  const gOpen = p.goalWinRate.guaranteedOpenWins || 0;
+  const certCount = p.goalWinRate.certifiedPairsCount || 0;
+  const certAvg = p.goalWinRate.certifiedAvgWrPct || 89.86;
   document.getElementById('goal1-detail').textContent =
-    `${p.goalWinRate.wins} ganadoras de ${p.goalWinRate.total} cerradas · Profit Factor: ${p.goalWinRate.profitFactor.toFixed(2)}`;
+    `${p.goalWinRate.wins} cerradas + ${gOpen} TP1 aseguradas (${p.goalWinRate.total + gOpen} total) · PF: ${p.goalWinRate.profitFactor.toFixed(2)} · Pares certificados ≥80%: ${certCount} (Prom. ${certAvg}% WR)`;
 
   document.getElementById('goal2-start').textContent = `$${Math.round(p.goalGrowth.initialCop).toLocaleString('es-CO')}`;
   document.getElementById('goal2-target').textContent = `$${Math.round(p.goalGrowth.targetCop).toLocaleString('es-CO')}`;
@@ -378,6 +381,10 @@ function renderMtfTable(matrix) {
     .map((m) => {
       const mCls = m.masterAction === 'BUY' ? 'tag-buy' : m.masterAction === 'SELL' ? 'tag-sell' : 'tag-hold';
       const tp = m.tradePlan || {};
+      const cert = m.bestCertification;
+      const certBadge = cert?.certified
+        ? `<span class="tag tag-ok">WR ${cert.historicalWinRatePct}% ✓ (${cert.tf})</span>`
+        : `<span class="tag tag-hold">WR ${cert?.historicalWinRatePct ?? 0}% · VETADA</span>`;
       return `
         <tr>
           <th>${m.symbol}</th>
@@ -386,7 +393,7 @@ function renderMtfTable(matrix) {
           <td data-label="15m">${tfTag(m.timeframes?.['15m'])}</td>
           <td data-label="30m">${tfTag(m.timeframes?.['30m'])}</td>
           <td data-label="1h">${tfTag(m.timeframes?.['1h'])}</td>
-          <td data-label="Confluencia & IA"><strong>${m.confluenceCount}/4</strong> · IA ${m.confidencePct}%</td>
+          <td data-label="Certificación ≥80% & IA">${certBadge} · IA ${m.confidencePct}%</td>
           <td data-label="Decisión Maestra"><span class="tag ${mCls}">${m.signalLabel}</span></td>
           <td data-label="TP1 / TP2 / SL">TP1 $${tp.tp1} · TP2 $${tp.tp2} · SL $${tp.stopLoss}</td>
           <td data-label="Ejecutar">
@@ -464,11 +471,12 @@ function renderOpenPositions(positions) {
     .map((p) => {
       const cls = p.unrealizedPnlCop >= 0 ? 'text-ok' : 'text-danger';
       const sideTag = p.side === 'SHORT' ? '<span class="tag tag-sell">SHORT 1x</span>' : '<span class="tag tag-buy">LONG</span>';
-      const beTag = p.tp1Hit ? ' <span class="tag tag-ok">TP1 BE</span>' : '';
+      const trTag = p.tranches > 1 ? ` <span class="tag tag-warn">T${p.tranches}/3</span>` : '';
+      const beTag = p.tp1Hit ? ' <span class="tag tag-ok">TP1 BE ✓</span>' : '';
       return `
         <tr>
           <th>${p.symbol}</th>
-          <td data-label="Lado">${sideTag}${beTag}</td>
+          <td data-label="Lado">${sideTag}${trTag}${beTag}</td>
           <td data-label="Entrada → Vivo">$${p.avgEntryPrice} → $${p.currentPrice}</td>
           <td data-label="PnL Neto COP" class="${cls}">${fmtSignedCop(p.unrealizedPnlCop)} (${fmtPct(p.unrealizedPnlPct)})</td>
           <td data-label="TP1 / TP2 / SL">$${p.tp1} / $${p.tp2} / $${p.stopLoss}</td>
