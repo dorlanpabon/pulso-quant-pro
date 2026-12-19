@@ -21,6 +21,11 @@ import { evaluateLegendsCouncil, computeFractionalKelly } from '../src/legends.j
 import { trainAndPredictWalkForwardML, evaluateMultiTimeframeMatrix } from '../src/ai-brain.js';
 import { passesFeeEdgeGate, evaluateStrategyAt, STRATEGY_IDS } from '../src/strategies.js';
 import { runBacktest, certifySymbolTimeframe } from '../src/backtest.js';
+import {
+  runPortfolioForwardSimulation,
+  runMonteCarloBootstrap,
+  evaluateProductionReadiness
+} from '../src/forward-benchmark.js';
 import { scanTriangularArbitrage } from '../src/binance.js';
 
 function makeSyntheticCandles(count = 340, base = 100, trendPerBar = 0.04) {
@@ -122,7 +127,7 @@ test('strategies + backtest bidireccional (LONG + SHORT + TP1 60% Break-Even): c
   const bearCandles = makeSyntheticCandles(360, 180, -0.18);
   for (const id of STRATEGY_IDS) {
     const sig = evaluateStrategyAt({ strategyId: id, candles: bearCandles, index: bearCandles.length - 1, allowShort: true });
-    assert.ok(['BUY', 'SELL', 'SELL_SHORT', 'HOLD', 'ADD_TRANCHE'].includes(sig.action));
+    assert.ok(['BUY', 'SELL', 'SELL_SHORT', 'HOLD'].includes(sig.action), 'Cero ADD_TRANCHE / cero martingala en v5');
   }
 
   const res = runBacktest({
@@ -161,6 +166,55 @@ test('strategies + backtest bidireccional (LONG + SHORT + TP1 60% Break-Even): c
   const cert = certifySymbolTimeframe({ candles: bearCandles, symbol: 'SOLUSDT', interval: '15m' });
   assert.equal(typeof cert.certified, 'boolean');
   assert.ok(cert.historicalWinRatePct >= 0 && cert.historicalWinRatePct <= 100);
+});
+
+test('forward-benchmark v5: simulación multi-activo, Monte Carlo 500x y Semáforo Institucional 5 Puertas', () => {
+  const bullA = makeSyntheticCandles(360, 100, 0.14);
+  const bullB = makeSyntheticCandles(360, 50, 0.08);
+  const sim = runPortfolioForwardSimulation({
+    klinesBySymbol: { BTCUSDT: bullA, SOLUSDT: bullB },
+    interval: '15m',
+    strategyId: 'sniper_elite_90',
+    capitalCop: 150000,
+    usdtCopRate: 3500
+  });
+  assert.equal(sim.initialCapitalCop, 150000);
+  assert.ok(Math.abs(sim.initialCapitalCop + sim.netPnlCop - sim.finalCapitalCop) <= 0.1);
+
+  // Verificar bloqueo cuando hay pocas operaciones o asimetría negativa (como en v4)
+  const notReady = evaluateProductionReadiness({
+    closedTrades: [
+      { netPnlCop: 300 },
+      { netPnlCop: 280 },
+      { netPnlCop: -3500 }
+    ],
+    initialCapitalCop: 150000
+  });
+  assert.equal(notReady.readyForRealMoney, false);
+
+  // Verificar aprobación cuando las 5 puertas institucionales se cumplen
+  const winningSample = Array.from({ length: 32 }, (_, idx) => ({
+    netPnlCop: idx % 4 === 0 ? -900 : 1150
+  }));
+  const mc = runMonteCarloBootstrap({ trades: winningSample, initialCapitalCop: 150000, runs: 500 });
+  assert.equal(mc.runs, 500);
+  assert.ok(mc.probProfitPct > 90);
+
+  const ready = evaluateProductionReadiness({
+    closedTrades: winningSample,
+    portfolioSummary: { drawdownPct: 2.1 },
+    forwardSuite: {
+      generatedAt: new Date().toISOString(),
+      suitePassed: true,
+      profitableTimeframesCount: 3,
+      stressProfitableTimeframesCount: 3,
+      totalTimeframesEvaluated: 4,
+      resultsByTf: {}
+    },
+    initialCapitalCop: 150000
+  });
+  assert.equal(ready.readyForRealMoney, true);
+  assert.equal(ready.passedGatesCount, 5);
 });
 
 test('arbitrage: detecta ciclo neto positivo y descarta ciclo absorbido por comisiones', async () => {

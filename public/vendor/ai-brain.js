@@ -7,7 +7,7 @@
 
 import { computeIndicatorBundle } from './indicators.js';
 import { evaluateLegendsCouncil, computeFractionalKelly } from './legends.js';
-import { passesFeeEdgeGate, evaluateStrategyAt } from './strategies.js';
+import { passesFeeEdgeGate, evaluateStrategyAt, getHigherTimeframeBias } from './strategies.js';
 import { certifySymbolTimeframe } from './backtest.js';
 
 export const TIMEFRAMES = ['5m', '15m', '30m', '1h'];
@@ -212,6 +212,9 @@ export function evaluateMultiTimeframeMatrix({
   let execCandles = null;
   const certifications = [];
 
+  const htf1hCandles = klinesByTf?.['1h'] || null;
+  const htf1hBundle = Array.isArray(htf1hCandles) && htf1hCandles.length >= 60 ? computeIndicatorBundle(htf1hCandles) : null;
+
   for (const tf of TIMEFRAMES) {
     const candles = klinesByTf?.[tf];
     if (!candles || candles.length < 60) {
@@ -232,6 +235,9 @@ export function evaluateMultiTimeframeMatrix({
 
     const bundle = computeIndicatorBundle(candles);
     const lastIdx = candles.length - 1;
+    const barTs = candles[lastIdx].closeTime ?? candles[lastIdx].openTime;
+    const htfForThisTf = tf === '1h' ? null : htf1hCandles;
+    const htfBias = tf === '1h' || !htf1hBundle ? 'NEUTRAL' : getHigherTimeframeBias(htf1hCandles, htf1hBundle, barTs);
     const council = evaluateLegendsCouncil({
       candles,
       bundle,
@@ -243,6 +249,7 @@ export function evaluateMultiTimeframeMatrix({
     const ml = trainAndPredictWalkForwardML({ candles, bundle, evalIndex: lastIdx });
     const cert = certifySymbolTimeframe({
       candles,
+      htfCandles: htfForThisTf,
       symbol,
       interval: tf,
       capitalCop,
@@ -252,13 +259,14 @@ export function evaluateMultiTimeframeMatrix({
       allowShort: true
     });
     const sniperSig = evaluateStrategyAt({
-      strategyId: cert.recommendedStrategyId || 'sniper_elite_90',
+      strategyId: cert.recommendedStrategyId || 'raschke_holy_grail',
       candles,
       bundle,
       index: lastIdx,
       feeRate,
       slippageRate,
-      allowShort: true
+      allowShort: true,
+      htfBias
     });
     certifications.push({
       tf,
@@ -359,22 +367,23 @@ export function evaluateMultiTimeframeMatrix({
 
   const refPrice = execCandles ? execCandles[execCandles.length - 1].close : 0;
   const refAtr = execBundle ? execBundle.atr14[execBundle.atr14.length - 1] || refPrice * 0.01 : refPrice * 0.01;
-  // Elegir la mejor certificación Walk-Forward (>= 80% WR) priorizando 1h -> 30m -> 15m -> 5m
-  const tfPriority = { '1h': 4, '30m': 3, '15m': 2, '5m': 1 };
+  // Elegir la mejor certificación Walk-Forward v5 (esperanza positiva + PF >= 1.30) priorizando 15m -> 30m -> 1h -> 5m
+  const tfPriority = { '15m': 4, '30m': 3, '1h': 2, '5m': 1 };
   const sortedCerts = [...certifications].sort((a, b) => {
     if (Number(b.certified) !== Number(a.certified)) return Number(b.certified) - Number(a.certified);
     if (Boolean(b.activeSignal) !== Boolean(a.activeSignal)) return Number(Boolean(b.activeSignal)) - Number(Boolean(a.activeSignal));
-    if (b.historicalWinRatePct !== a.historicalWinRatePct) return b.historicalWinRatePct - a.historicalWinRatePct;
+    if (b.profitFactor !== a.profitFactor) return (b.profitFactor || 0) - (a.profitFactor || 0);
     return (tfPriority[b.tf] || 0) - (tfPriority[a.tf] || 0);
   });
   const bestCertification = sortedCerts[0] || {
     tf: executionTf,
     certified: false,
-    recommendedStrategyId: 'sniper_elite_90',
-    recommendedShortName: 'Sniper Élite 90%',
+    recommendedStrategyId: 'raschke_holy_grail',
+    recommendedShortName: 'Raschke Santo Grial v5',
     historicalWinRatePct: 0,
     oosWinRatePct: 0,
     profitFactor: 0,
+    payoffRatio: 0,
     netReturnPct: 0,
     totalTrades: 0,
     activeSignal: null
@@ -509,24 +518,24 @@ export function evaluateMultiTimeframeMatrix({
 
 export function buildTradeLevels({ direction = 'LONG', entryPrice, atr, feeRate = 0.00075, slippageRate = 0.0003 }) {
   const roundTrip = 2 * feeRate + 2 * slippageRate;
-  const minStopDist = entryPrice * 0.0085;
-  const stopDist = Math.max(minStopDist, 1.45 * atr);
-  const tp1Dist = Math.max(stopDist * 0.95, entryPrice * (2.6 * roundTrip));
-  const tp2Dist = Math.max(stopDist * 2.4, tp1Dist * 2.1);
+  const minStopDist = entryPrice * 0.01;
+  const stopDist = Math.max(minStopDist, 1.55 * atr);
+  const tp1Dist = Math.max(stopDist * 1.35, entryPrice * (2.8 * roundTrip));
+  const tp2Dist = Math.max(stopDist * 3.4, tp1Dist * 2.4);
 
   if (direction === 'SHORT') {
     return {
       stopLoss: round6(entryPrice + stopDist),
       tp1: round6(entryPrice - tp1Dist),
       tp2: round6(entryPrice - tp2Dist),
-      breakEvenLockPrice: round6(entryPrice * (1 - roundTrip - 0.0006))
+      breakEvenLockPrice: round6(entryPrice * (1 - roundTrip - 0.0005))
     };
   }
   return {
     stopLoss: round6(entryPrice - stopDist),
     tp1: round6(entryPrice + tp1Dist),
     tp2: round6(entryPrice + tp2Dist),
-    breakEvenLockPrice: round6(entryPrice * (1 + roundTrip + 0.0006))
+    breakEvenLockPrice: round6(entryPrice * (1 + roundTrip + 0.0005))
   };
 }
 

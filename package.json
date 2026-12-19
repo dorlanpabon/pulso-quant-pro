@@ -1,6 +1,6 @@
 {
   "name": "pulso-quant-pro",
-  "version": "3.0.0",
+  "version": "5.0.0",
   "description": "Plataforma cuantitativa en tiempo real (WebSocket + SSE), multi-temporalidad (5m/15m/30m/1h), 8 Traders Legendarios e IA Dual para Binance Colombia",
   "type": "module",
   "main": "src/server.js",
@@ -8,6 +8,7 @@
     "start": "node src/server.js",
     "test": "node --test test/*.test.js",
     "backtest": "node src/cli-backtest.js",
+    "forward-test": "node src/forward-benchmark.js",
     "build:cloud": "node scripts/build-cloud.js",
     "prod": "powershell -ExecutionPolicy Bypass -File scripts/start-production.ps1"
   },

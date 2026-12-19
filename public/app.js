@@ -43,6 +43,8 @@ async function handleCloudApi(path, options = {}) {
   if (path === '/api/dashboard') return eng.getDashboard();
   if (path === '/api/scan') return eng.scanAll();
   if (path === '/api/tournament') return eng.runTournament(body);
+  if (path === '/api/production-readiness') return eng.getProductionReadiness();
+  if (path === '/api/forward-test') return eng.runForwardSuite(body);
   if (path === '/api/arbitrage') return eng.runArbitrage();
   if (path === '/api/fees/calculate') return eng.calculateFees(body);
   if (path === '/api/ai/analyze') return eng.analyzeAi(body.symbol || 'BTCUSDT');
@@ -328,6 +330,7 @@ function renderDashboard() {
   renderClosedTrades(d.portfolio.closedTrades || []);
   renderEvents(d.events || []);
   renderLegendsCouncil();
+  if (d.productionReadiness) renderProductionReadiness(d.productionReadiness);
   drawCandleChart();
 }
 
@@ -826,6 +829,107 @@ async function loadProductionInfo() {
   }
 }
 
+function renderProductionReadiness(readiness) {
+  if (!readiness) return;
+  const prog = document.getElementById('prod-gate-progress');
+  const progLabel = document.getElementById('prod-gate-progress-label');
+  const verdictEl = document.getElementById('prod-verdict-badge');
+  const explEl = document.getElementById('prod-explanation-text');
+  const lessonEl = document.getElementById('prod-v4-lesson-text');
+  const tbody = document.getElementById('prod-gates-tbody');
+
+  prog.max = readiness.totalGatesCount || 5;
+  prog.value = readiness.passedGatesCount || 0;
+  prog.classList.toggle('progress-ready', Boolean(readiness.readyForRealMoney));
+  progLabel.textContent = `Puertas institucionales superadas: ${readiness.passedGatesCount} / ${readiness.totalGatesCount}`;
+
+  verdictEl.textContent = readiness.verdict;
+  verdictEl.className = readiness.readyForRealMoney ? 'text-ok' : 'text-warn';
+  explEl.textContent = readiness.explanation;
+
+  if (readiness.historicalV4Lesson && readiness.historicalV4Lesson.totalTrades > 0) {
+    const h = readiness.historicalV4Lesson;
+    lessonEl.hidden = false;
+    lessonEl.textContent = `Lección Empírica Archivada (v4 · Dic 15–19): ${h.totalTrades} ops reales en vivo (${h.winningTrades} ganadas = ${h.winRatePct}% WR), pero Payoff ${h.payoffRatio}x (+$${Math.round(h.avgWinCop)} vs -$${Math.round(h.avgLossCop)} COP) dejó ${fmtSignedCop(h.netPnlCop)}. Corregido en v5 con 1 solo tramo asimétrico.`;
+  } else {
+    lessonEl.hidden = true;
+  }
+
+  tbody.innerHTML = (readiness.gates || [])
+    .map((g) => {
+      const cls = g.passed ? 'tag-ok' : 'tag-warn';
+      return `
+        <tr>
+          <th>${escapeHtml(g.name)}</th>
+          <td>${escapeHtml(g.target)}</td>
+          <td>${escapeHtml(g.currentValue)}</td>
+          <td><span class="tag ${cls}">${escapeHtml(g.statusLabel)}</span></td>
+        </tr>
+      `;
+    })
+    .join('');
+
+  if (readiness.forwardSuiteSummary?.resultsByTf) {
+    const box = document.getElementById('forward-suite-box');
+    const stbody = document.getElementById('forward-suite-tbody');
+    box.hidden = false;
+    stbody.innerHTML = Object.values(readiness.forwardSuiteSummary.resultsByTf)
+      .map((r) => {
+        const baseCls = r.netPnlCop >= 0 ? 'text-ok' : 'text-danger';
+        const oosCls = r.oosNetPnlCop >= 0 ? 'text-ok' : 'text-danger';
+        const strCls = r.stressNetPnlCop >= 0 ? 'text-ok' : 'text-danger';
+        return `
+          <tr>
+            <th>${escapeHtml(r.tf)}</th>
+            <td>${r.totalTrades}</td>
+            <td>${r.winRatePct}%</td>
+            <td>${r.profitFactor}</td>
+            <td>${r.payoffRatio}x</td>
+            <td class="${baseCls}">${fmtSignedCop(r.netPnlCop)} (${fmtPct(r.netReturnPct)})</td>
+            <td class="${oosCls}">${r.oosWinRatePct}% WR (${fmtSignedCop(r.oosNetPnlCop)})</td>
+            <td class="${strCls}">${fmtSignedCop(r.stressNetPnlCop)}</td>
+            <td>${r.monteCarlo?.probProfitPct ?? 0}% / DD P95 ${r.monteCarlo?.p95MaxDrawdownPct ?? 0}%</td>
+          </tr>
+        `;
+      })
+      .join('');
+  }
+}
+
+async function handleRunForwardSuite() {
+  const btn = document.getElementById('btn-run-forward-suite');
+  const prog = document.getElementById('prod-gate-progress');
+  const verdictEl = document.getElementById('prod-verdict-badge');
+  btn.disabled = true;
+  btn.textContent = 'Auditando 5m·15m·30m·1h + Estrés...';
+  // Indeterminate state while fetching and simulating 40,000 candles
+  prog.removeAttribute('value');
+  verdictEl.textContent = 'Ejecutando simulación Rolling Walk-Forward, Prueba de Estrés y Monte Carlo 500x...';
+  try {
+    const res = await api('/api/forward-test', {
+      method: 'POST',
+      body: JSON.stringify({ limit: 720 })
+    });
+    if (state.dashboard) {
+      state.dashboard.productionReadiness = res.productionReadiness;
+    }
+    renderProductionReadiness(res.productionReadiness);
+    showToast(
+      `Prueba Forward completada: ${res.suite.profitableTimeframesCount}/4 TFs rentables y ${res.suite.stressProfitableTimeframesCount}/4 sobreviven estrés.`
+    );
+  } catch (err) {
+    if (state.dashboard?.productionReadiness) {
+      renderProductionReadiness(state.dashboard.productionReadiness);
+    } else {
+      prog.value = 0;
+    }
+    showToast(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Ejecutar Prueba Forward + Estrés (5m·15m·30m·1h)';
+  }
+}
+
 function escapeHtml(str) {
   return String(str ?? '')
     .replace(/&/g, '&amp;')
@@ -882,6 +986,7 @@ async function boot() {
 
   document.getElementById('btn-ai-thesis').addEventListener('click', handleAiThesis);
   document.getElementById('btn-run-tournament').addEventListener('click', handleRunTournament);
+  document.getElementById('btn-run-forward-suite').addEventListener('click', handleRunForwardSuite);
   document.getElementById('btn-apply-winner').addEventListener('click', async () => {
     if (!state.tournament?.winner) return;
     const w = state.tournament.winner;

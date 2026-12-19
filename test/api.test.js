@@ -146,6 +146,29 @@ test('API v3 integración: TP1 tick-a-tick tiempo real, SSE stream, seguridad PI
     assert.equal(rawJson.includes('SECRET_TG'), false);
     assert.equal(setRes.data.settings.hasGeminiKey, true);
 
+    // 5B. Semáforo Institucional (/api/production-readiness, /api/forward-test y bloqueo preventivo de LIVE_SPOT)
+    const readyRes = await fetch(`${baseUrl}/api/production-readiness`).then((r) => r.json());
+    assert.equal(readyRes.ok, true);
+    assert.equal(readyRes.data.readyForRealMoney, false);
+    assert.equal(readyRes.data.totalGatesCount, 5);
+
+    const blockedLive = await fetch(`${baseUrl}/api/settings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'LIVE_SPOT' })
+    });
+    assert.equal(blockedLive.status, 500);
+    const blockedLiveJson = await blockedLive.json();
+    assert.ok(blockedLiveJson.error.includes('Semáforo Institucional'));
+
+    const fwRes = await fetch(`${baseUrl}/api/forward-test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ limit: 260 })
+    }).then((r) => r.json());
+    assert.equal(fwRes.ok, true);
+    assert.ok(fwRes.data.suite.resultsByTf['15m']);
+
     // 6. Stream SSE /api/stream responde con event: tick
     const ac = new AbortController();
     const sseRes = await fetch(`${baseUrl}/api/stream`, { signal: ac.signal });

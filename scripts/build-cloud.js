@@ -8,7 +8,15 @@ const root = path.resolve(__dirname, '..');
 const srcDir = path.join(root, 'src');
 const outDir = path.join(root, 'public', 'vendor');
 
-const SHARED_MODULES = ['fees.js', 'indicators.js', 'legends.js', 'strategies.js', 'backtest.js', 'ai-brain.js'];
+const SHARED_MODULES = [
+  'fees.js',
+  'indicators.js',
+  'legends.js',
+  'strategies.js',
+  'backtest.js',
+  'ai-brain.js',
+  'forward-benchmark.js'
+];
 
 await fs.mkdir(outDir, { recursive: true });
 for (const file of SHARED_MODULES) {

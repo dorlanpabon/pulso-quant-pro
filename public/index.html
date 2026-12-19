@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light dark">
-  <title>PULSO QUANT PRO v4.0 — Sniper 85-95% WR · Tiempo Real (5m/15m/30m/1h) · 8 Leyendas + IA</title>
+  <title>PULSO QUANT PRO v5.0 — Motor Asimétrico Sin Martingala · Tiempo Real (5m/15m/30m/1h) · Semáforo Producción</title>
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
@@ -12,8 +12,8 @@
     <div class="brand-group">
       <div class="brand-mark" aria-hidden="true">PQ</div>
       <div>
-        <h1 class="brand-title">PULSO QUANT PRO <span class="badge-ver">v4.0 SNIPER 85-95% WR</span></h1>
-        <p class="brand-subtitle">Puerta Walk-Forward ≥80% WR · Anti-Persecución · WebSocket Binance Sub-Segundo · 5m/15m/30m/1h</p>
+        <h1 class="brand-title">PULSO QUANT PRO <span class="badge-ver">v5.0 ASIMÉTRICO · CERO MARTINGALA</span></h1>
+        <p class="brand-subtitle">Triple Pantalla Elder · Cosecha 45% TP1 (1.35R) + Runner 55% · Semáforo 5 Puertas Dinero Real</p>
       </div>
     </div>
 
@@ -71,7 +71,7 @@
         </div>
         <p id="goal1-detail" class="muted">0 ganadoras de 0 cerradas · Profit Factor: 0.00 · Objetivo: &gt;95%</p>
         <p class="integrity-note">
-          <strong>Puerta Estricta ≥80% WR:</strong> El motor <em>veta automáticamente</em> monedas ruidosas (&lt;80% histórico), aplica <strong>Anti-Persecución</strong> (jamás vende pisos ni compra techos) y cosecha <strong>75% en TP1 + Break-Even</strong>.
+          <strong>Motor Asimétrico v5 (Sin Promedio en Perdedoras):</strong> Opera <strong>1 solo tramo</strong> en pares con <em>Profit Factor ≥ 1.30</em>, aplica Triple Pantalla de Elder, cosecha <strong>45% en TP1 (1.35R)</strong> y deja correr <strong>55% hasta 3.4R</strong> con Chandelier ATR.
         </p>
       </article>
 
@@ -410,7 +410,7 @@
       <!-- PANEL 6: PRODUCCIÓN, DINERO DE PRUEBA ↔ REAL, GEMINI IA & TELEGRAM -->
       <div role="tabpanel" id="panel-prod" aria-labelledby="tab-prod" hidden="until-found">
         <div class="panel-card">
-          <h2>Centro de Producción: Despliegue HTTPS, Dinero de Prueba ↔ Dinero Real y Gemini IA</h2>
+          <h2>Centro de Producción: Semáforo Institucional Dinero Real, Pruebas Forward &amp; Despliegue HTTPS</h2>
           <div class="winner-banner">
             <div>
               <span class="eyebrow">DESPLIEGUE DE PRODUCCIÓN ACTIVO</span>
@@ -421,6 +421,68 @@
               <button type="button" id="btn-copy-url" class="btn btn-ghost">Copiar URL Pública</button>
             </div>
           </div>
+
+          <!-- SEMÁFORO INSTITUCIONAL DE PASO A PRODUCCIÓN REAL (5 PUERTAS + FORWARD SUITE) -->
+          <section class="card readiness-section" aria-labelledby="prod-readiness-heading">
+            <div class="panel-header-row">
+              <div>
+                <span class="eyebrow">AUDITORÍA FORWARD EN VIVO («DE AQUÍ EN ADELANTE») · PROTECCIÓN DE CAPITAL REAL</span>
+                <h3 id="prod-readiness-heading">Semáforo Institucional para Habilitar Dinero Real</h3>
+                <p id="prod-verdict-badge" class="muted" role="status" aria-live="polite">Evaluando puertas institucionales...</p>
+              </div>
+              <div class="controls-inline">
+                <button type="button" id="btn-run-forward-suite" class="btn btn-primary">Ejecutar Prueba Forward + Estrés (5m·15m·30m·1h)</button>
+              </div>
+            </div>
+
+            <div class="readiness-progress-row">
+              <label for="prod-gate-progress" id="prod-gate-progress-label">Puertas superadas: 0 / 5</label>
+              <progress id="prod-gate-progress" max="5" value="0"></progress>
+            </div>
+
+            <p id="prod-explanation-text" class="integrity-note"></p>
+            <p id="prod-v4-lesson-text" class="warning-box" hidden></p>
+
+            <div tabindex="0" role="region" aria-labelledby="prod-gates-caption" class="table-wrapper">
+              <table id="prod-gates-table" class="labeled-responsive-table gates-table">
+                <caption id="prod-gates-caption" class="sr-only">Checklist de 5 puertas institucionales para operar con dinero real</caption>
+                <thead>
+                  <tr>
+                    <th>Puerta Institucional</th>
+                    <th>Meta Requerida</th>
+                    <th>Medición Actual</th>
+                    <th>Estado</th>
+                  </tr>
+                </thead>
+                <tbody id="prod-gates-tbody">
+                  <tr><td colspan="4" class="muted">Cargando estado del Semáforo Institucional...</td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div id="forward-suite-box" hidden>
+              <h4 id="forward-suite-caption" class="section-sub">Resultados Multi-Activo Rolling Walk-Forward + Estrés (0.10% Fee + 0.05% Slippage) + Monte Carlo 500x</h4>
+              <div tabindex="0" role="region" aria-labelledby="forward-suite-caption" class="table-wrapper">
+                <table id="forward-suite-table" class="labeled-responsive-table suite-table">
+                  <caption class="sr-only">Resultados forward multi-temporalidad con prueba de estrés y Monte Carlo</caption>
+                  <thead>
+                    <tr>
+                      <th>Temporalidad</th>
+                      <th>Ops</th>
+                      <th>Win Rate</th>
+                      <th>Profit Factor</th>
+                      <th>Payoff</th>
+                      <th>Neto Base COP</th>
+                      <th>Prueba Ciega OOS</th>
+                      <th>Estrés (0.10%+0.05%)</th>
+                      <th>Monte Carlo Ganar / DD P95</th>
+                    </tr>
+                  </thead>
+                  <tbody id="forward-suite-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </section>
 
           <div class="two-col">
             <form id="settings-form" class="card form-stack">

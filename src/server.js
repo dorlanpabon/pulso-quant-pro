@@ -106,7 +106,7 @@ async function handleApiRequest({ req, res, pathname, method, url, engine, produ
       ok: true,
       data: {
         status: 'PRODUCTION_LIVE',
-        version: '3.0.0',
+        version: '5.0.0',
         uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
         mode: engine.state?.settings?.mode,
         realtime: engine.realtimeStatusProvider(),
@@ -114,6 +114,10 @@ async function handleApiRequest({ req, res, pathname, method, url, engine, produ
         isRemote: isRemoteRequest(req)
       }
     });
+  }
+
+  if (method === 'GET' && pathname === '/api/production-readiness') {
+    return sendJson(res, 200, { ok: true, data: engine.getProductionReadiness() });
   }
 
   if (method === 'GET' && pathname === '/api/production-info') {
@@ -217,6 +221,15 @@ async function handleApiRequest({ req, res, pathname, method, url, engine, produ
       capitalCop: body.capitalCop ? Number(body.capitalCop) : undefined,
       feeTier: body.feeTier || undefined,
       allowShort: body.allowShort !== false
+    });
+    return sendJson(res, 200, { ok: true, data });
+  }
+
+  if (method === 'POST' && pathname === '/api/forward-test') {
+    const body = await readJsonBody(req);
+    const data = await engine.runLiveForwardSuite({
+      strategyId: body.strategyId || undefined,
+      limit: Math.min(1000, Math.max(260, Number(body.limit) || 600))
     });
     return sendJson(res, 200, { ok: true, data });
   }

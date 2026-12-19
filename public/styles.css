@@ -722,6 +722,115 @@ tbody th {
   gap: 0.35rem;
 }
 
+/* Semáforo Institucional & Native <progress> (modern-web-guidance: progress + responsive-table) */
+.readiness-section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.readiness-progress-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  font-size: 0.83rem;
+  font-weight: 600;
+}
+
+progress {
+  appearance: none;
+  border: 0 solid;
+  overflow: clip;
+  container-type: inline-size;
+  inline-size: 100%;
+  block-size: 11px;
+  --progress-bar-radius: 1e5px;
+  --progress-bar-track: var(--surface-alt);
+  --progress-bar-fill: var(--accent);
+  --progress-bar-indeterminate-size: 30%;
+  --progress-bar-indeterminate-animation-duration: 1.5s;
+  border-radius: var(--progress-bar-radius);
+  background: var(--progress-bar-track);
+  box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.12);
+
+  @media (prefers-reduced-motion: reduce) {
+    --progress-bar-indeterminate-animation-duration: 10s;
+  }
+}
+
+progress.progress-ready {
+  --progress-bar-fill: var(--ok);
+}
+
+progress:dir(rtl) {
+  --progress-bar-indeterminate-animation: progress-bar-indeterminate var(--progress-bar-indeterminate-animation-duration) infinite linear reverse;
+}
+
+progress:indeterminate {
+  --progress-bar-animation: var(
+    --progress-bar-indeterminate-animation,
+    progress-bar-indeterminate var(--progress-bar-indeterminate-animation-duration) infinite linear
+  );
+}
+
+progress::-webkit-progress-bar {
+  background: transparent;
+}
+
+progress::-webkit-progress-value {
+  background: var(--progress-bar-fill);
+  border-radius: var(--progress-bar-radius);
+  transition: inline-size 0.3s;
+  animation: var(--progress-bar-animation, revert-rule);
+}
+
+progress::-moz-progress-bar {
+  background: var(--progress-bar-fill);
+  border-radius: var(--progress-bar-radius);
+  transition: inline-size 0.3s;
+  animation: var(--progress-bar-animation, revert-rule);
+}
+
+@keyframes progress-bar-indeterminate {
+  from, to {
+    inline-size: var(--progress-bar-indeterminate-size);
+    margin-right: auto;
+  }
+  from { translate: -100%; }
+  to { translate: 100cqi; }
+}
+
+.gates-table {
+  --label-2: "Meta Requerida";
+  --label-3: "Medición Actual";
+  --label-4: "Estado";
+}
+
+.suite-table {
+  --label-2: "Ops";
+  --label-3: "Win Rate";
+  --label-4: "Profit Factor";
+  --label-5: "Payoff";
+  --label-6: "Neto Base COP";
+  --label-7: "Prueba Ciega OOS";
+  --label-8: "Estrés (0.10%+0.05%)";
+  --label-9: "Monte Carlo Ganar / DD P95";
+}
+
+@container (width < 640px) {
+  .labeled-responsive-table td::before {
+    content: "";
+  }
+  .labeled-responsive-table td:nth-child(2)::before { content: var(--label-2) ": "; }
+  .labeled-responsive-table td:nth-child(3)::before { content: var(--label-3) ": "; }
+  .labeled-responsive-table td:nth-child(4)::before { content: var(--label-4) ": "; }
+  .labeled-responsive-table td:nth-child(5)::before { content: var(--label-5) ": "; }
+  .labeled-responsive-table td:nth-child(6)::before { content: var(--label-6) ": "; }
+  .labeled-responsive-table td:nth-child(7)::before { content: var(--label-7) ": "; }
+  .labeled-responsive-table td:nth-child(8)::before { content: var(--label-8) ": "; }
+  .labeled-responsive-table td:nth-child(9)::before { content: var(--label-9) ": "; }
+}
+
 /* Native Dialog (modern-web-guidance: dialog) */
 dialog {
   max-width: 500px;

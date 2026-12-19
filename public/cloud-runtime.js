@@ -9,9 +9,10 @@ import { STRATEGIES } from './vendor/strategies.js';
 import { LEGENDS_CATALOG } from './vendor/legends.js';
 import { evaluateMultiTimeframeMatrix, generateExecutiveAiThesis, TIMEFRAMES } from './vendor/ai-brain.js';
 import { runTournament } from './vendor/backtest.js';
+import { runRollingForwardSuite, evaluateProductionReadiness } from './vendor/forward-benchmark.js';
 
 const TRACKED_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'XRPUSDT', 'DOGEUSDT', 'AVAXUSDT', 'PAXGUSDT'];
-const STORAGE_KEY = 'pulso_cloud_state_v40_sniper90';
+const STORAGE_KEY = 'pulso_cloud_state_v50_asym';
 const BINANCE = 'https://api.binance.com';
 
 const TRIANGULAR_ROUTES = [
@@ -46,6 +47,7 @@ export class BrowserCloudEngine {
     this.candlesBySymbolTf = {};
     this.mtfMatrix = [];
     this.lastTournament = null;
+    this.lastForwardSuite = null;
     this.lastCloseCooldown = new Map();
 
     this.ws = null;
@@ -91,18 +93,18 @@ export class BrowserCloudEngine {
         {
           time: new Date().toISOString(),
           level: 'CLOUD',
-          message: 'Pulso v4.0 Sniper Élite 24/7 activo: puerta estricta ≥80%–95% WR + Anti-Persecución + 3 Tramos.'
+          message: 'Pulso v5.0 Asimétrico Cloud 24/7 activo: Cero Martingala (1 tramo), Triple Pantalla de Elder y Cosecha 45% TP1 + Runner 55%.'
         }
       ],
       settings: {
         mode: 'PAPER_PRO',
-        strategyId: 'sniper_elite_90',
+        strategyId: 'raschke_holy_grail',
         interval: '15m',
         feeTier: 'bnb_discount',
         autoPaperExecute: true,
         allowShort: true,
         enablePartialTp1: true,
-        riskGuards: { maxDailyLossPct: 3.5, maxDrawdownPct: 10, maxOpenPositions: 2 }
+        riskGuards: { maxDailyLossPct: 3.5, maxDrawdownPct: 8.0, maxOpenPositions: 2 }
       }
     };
   }
@@ -326,42 +328,11 @@ export class BrowserCloudEngine {
     const exitP = pos.side === 'LONG' ? bidPrice : askPrice;
     pos.lastPrice = exitP;
 
-    // Escalado Tramo 2 / Tramo 3 en tiempo real para Sniper Élite
-    if (pos.strategyId === 'sniper_elite_90' && !pos.tp1Hit && (pos.tranches || 1) < 3) {
-      const tr = pos.tranches || 1;
-      const fp = pos.firstEntryPrice || pos.avgEntryPrice;
-      const add2 = tr === 1 && ((pos.side === 'LONG' && exitP <= fp * 0.984) || (pos.side === 'SHORT' && exitP >= fp * 1.016));
-      const add3 = tr === 2 && ((pos.side === 'LONG' && exitP <= fp * 0.966) || (pos.side === 'SHORT' && exitP >= fp * 1.034));
-      if ((add2 || add3) && this.state.cashUsdt >= BINANCE_MIN_NOTIONAL_USDT * 1.1) {
-        const feeRate = this.getFeeRate();
-        const alloc = Math.min(this.state.cashUsdt, pos.trancheSizeUsdt || 7.2);
-        const execP = pos.side === 'LONG' ? askPrice : bidPrice;
-        const fee = alloc * feeRate;
-        const addQty = (alloc - fee) / execP;
-        const newQty = pos.quantity + addQty;
-        pos.avgEntryPrice = round6((pos.avgEntryPrice * pos.quantity + execP * addQty) / newQty);
-        pos.quantity = round6(newQty);
-        pos.costBasisUsdt = round4(pos.costBasisUsdt + alloc);
-        pos.initialCostBasisUsdt = round4((pos.initialCostBasisUsdt || pos.costBasisUsdt) + alloc);
-        pos.tranches = tr + 1;
-        const rt = 2 * feeRate + 0.0006;
-        const tm = Math.max(0.0068, 2.9 * rt);
-        pos.tp1 = round6(pos.side === 'LONG' ? pos.avgEntryPrice * (1 + tm) : pos.avgEntryPrice * (1 - tm));
-        pos.tp2 = round6(pos.side === 'LONG' ? pos.avgEntryPrice * (1 + tm * 2.0) : pos.avgEntryPrice * (1 - tm * 2.0));
-        pos.stopLoss = round6(pos.side === 'LONG' ? pos.avgEntryPrice * 0.964 : pos.avgEntryPrice * 1.036);
-        this.state.cashUsdt = round4(this.state.cashUsdt - alloc);
-        this.state.totalFeesPaidUsdt = round4(this.state.totalFeesPaidUsdt + fee);
-        this.logEvent('TRANCHE', `[CLOUD] Tramo ${pos.tranches}/3 en ${symbol} → Promedio $${pos.avgEntryPrice} | TP1 $${pos.tp1}`);
-        this.saveState();
-        this.onTrade({ type: 'TRANCHE', symbol });
-        return;
-      }
-    }
-
+    // Cosecha Parcial TP1 Asimétrica (45% en TP1 + Runner 55% protegido en Break-Even; CERO promedio en perdedoras)
     if (this.state.settings.enablePartialTp1 && !pos.tp1Hit && pos.tp1) {
       if ((pos.side === 'LONG' && exitP >= pos.tp1) || (pos.side === 'SHORT' && exitP <= pos.tp1)) {
         const feeRate = this.getFeeRate();
-        const frac = pos.strategyId === 'sniper_elite_90' ? 0.75 : 0.6;
+        const frac = STRATEGIES[pos.strategyId]?.tp1Fraction || 0.45;
         const pQty = pos.quantity * frac;
         const pCol = pos.costBasisUsdt * frac;
         const fee = pQty * exitP * feeRate;
@@ -410,33 +381,32 @@ export class BrowserCloudEngine {
         if (this.state.positions.find((p) => p.symbol === r.symbol)) return false;
         const side = r.masterAction === 'SELL' ? 'SHORT' : 'LONG';
         if (side === 'SHORT' && !this.state.settings.allowShort) return false;
-        if (now - (this.lastCloseCooldown.get(r.symbol) || 0) < 120_000) return false;
-        return r.bestCertification.historicalWinRatePct >= 80;
+        if (now - (this.lastCloseCooldown.get(r.symbol) || 0) < 180_000) return false;
+        return (r.bestCertification.profitFactor || 0) >= 1.3;
       })
       .sort(
         (a, b) =>
-          (b.bestCertification?.historicalWinRatePct || 0) * (b.bestCertification?.profitFactor || 1) -
-          (a.bestCertification?.historicalWinRatePct || 0) * (a.bestCertification?.profitFactor || 1)
+          (b.bestCertification?.profitFactor || 1) * Math.max(50, b.bestCertification?.historicalWinRatePct || 50) -
+          (a.bestCertification?.profitFactor || 1) * Math.max(50, a.bestCertification?.historicalWinRatePct || 50)
       );
 
     for (const r of cands) {
       if (this.state.positions.length >= maxPos) break;
-      const stratId = r.bestCertification?.recommendedStrategyId || 'sniper_elite_90';
+      const stratId = r.bestCertification?.recommendedStrategyId || 'raschke_holy_grail';
       const slots = Math.max(1, maxPos - this.state.positions.length);
       const slotUsdt = this.state.cashUsdt / slots;
-      const trancheUsdt = stratId === 'sniper_elite_90' ? Math.max(BINANCE_MIN_NOTIONAL_USDT * 1.15, slotUsdt / 3) : Math.max(BINANCE_MIN_NOTIONAL_USDT * 1.25, slotUsdt * 0.9);
-      const allocUsdt = Math.min(this.state.cashUsdt, trancheUsdt);
+      const allocUsdt = Math.min(this.state.cashUsdt, Math.max(BINANCE_MIN_NOTIONAL_USDT * 1.2, slotUsdt * 0.9));
       if (allocUsdt < BINANCE_MIN_NOTIONAL_USDT * 1.1) break;
       this.openPosition({
         symbol: r.symbol,
         side: r.masterAction === 'SELL' ? 'SHORT' : 'LONG',
         amountUsdt: allocUsdt,
         strategyId: stratId,
-        trancheSizeUsdt: trancheUsdt,
+        trancheSizeUsdt: allocUsdt,
         tp1: r.tradePlan.tp1,
         tp2: r.tradePlan.tp2,
         stopLoss: r.tradePlan.stopLoss,
-        reason: `Sniper Certificado Cloud (${r.bestCertification.historicalWinRatePct}% WR · PF ${r.bestCertification.profitFactor})`
+        reason: `Setup Asimétrico Cloud v5 (${r.bestCertification.historicalWinRatePct}% WR · PF ${r.bestCertification.profitFactor})`
       });
     }
   }
@@ -697,18 +667,55 @@ export class BrowserCloudEngine {
     return { connected: this.connected, ticksReceived: this.ticksReceived, ticksPerSecond: this.ticksPerSecond };
   }
 
+  getProductionReadiness() {
+    return evaluateProductionReadiness({
+      closedTrades: this.state.closedTrades || [],
+      portfolioSummary: this.computePortfolio(),
+      forwardSuite: this.lastForwardSuite,
+      initialCapitalCop: this.state.initialCapitalCop || 150000,
+      usdtCopRate: this.colombia.usdtCopRate || 3450
+    });
+  }
+
+  async runForwardSuite({ strategyId = null, limit = 600 } = {}) {
+    const useStrat = strategyId || this.state.settings.strategyId || 'raschke_holy_grail';
+    const klinesByTf = { '5m': {}, '15m': {}, '30m': {}, '1h': {} };
+    const htf4hBySymbol = {};
+    for (const tf of ['5m', '15m', '30m', '1h', '4h']) {
+      const arr = await Promise.all(TRACKED_SYMBOLS.map((sym) => this.fetchKlines(sym, tf, limit)));
+      TRACKED_SYMBOLS.forEach((sym, i) => {
+        if (tf === '4h') htf4hBySymbol[sym] = arr[i];
+        else klinesByTf[tf][sym] = arr[i];
+      });
+    }
+    this.lastForwardSuite = runRollingForwardSuite({
+      klinesByTf,
+      htf4hBySymbol,
+      strategyId: useStrat,
+      capitalCop: this.state.initialCapitalCop || 150000,
+      usdtCopRate: this.colombia.usdtCopRate || 3450,
+      feeRate: this.getFeeRate(),
+      slippageRate: 0.0003
+    });
+    return {
+      suite: this.lastForwardSuite,
+      productionReadiness: this.getProductionReadiness()
+    };
+  }
+
   getDashboard() {
-    const activeTf = this.state.settings.interval || '5m';
+    const activeTf = this.state.settings.interval || '15m';
     const candlesBySymbol = {};
     for (const s of TRACKED_SYMBOLS) {
       candlesBySymbol[s] = (this.candlesBySymbolTf?.[s]?.[activeTf] || []).slice(-110);
     }
     return {
-      version: '3.1.0-cloud',
+      version: '5.0.0-cloud',
       cloudAutonomous: true,
       realtime: this.getRealtimeStatus(),
       colombia: this.colombia,
       portfolio: this.computePortfolio(),
+      productionReadiness: this.getProductionReadiness(),
       settings: { ...this.state.settings, hasBinanceKeys: false, hasTelegram: false, hasGeminiKey: false },
       strategiesCatalog: Object.values(STRATEGIES),
       legendsCatalog: LEGENDS_CATALOG,

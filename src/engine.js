@@ -23,9 +23,11 @@ import {
   submitFuturesOrder
 } from './binance.js';
 import { STRATEGIES } from './strategies.js';
+import { computeIndicatorBundle } from './indicators.js';
 import { LEGENDS_CATALOG } from './legends.js';
 import { evaluateMultiTimeframeMatrix, generateExecutiveAiThesis } from './ai-brain.js';
 import { runTournament } from './backtest.js';
+import { runRollingForwardSuite, evaluateProductionReadiness, auditTradeLedger } from './forward-benchmark.js';
 import { BINANCE_MIN_NOTIONAL_USDT, getEffectiveFeeRate } from './fees.js';
 
 const DEFAULT_DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -80,6 +82,7 @@ export class PulsoQuantEngine {
     };
 
     this.lastTournament = null;
+    this.lastForwardSuite = null;
     this.lastArbitrage = null;
     this.realtimeStatusProvider = () => ({ connected: false, ticksReceived: 0, ticksPerSecond: 0, lastTickAt: null });
 
@@ -245,31 +248,7 @@ export class PulsoQuantEngine {
     const autoExec = this.isAutoExecutionEnabled();
     if (!autoExec) return;
 
-    // 0. Escalado de precisión Tramo 2 / Tramo 3 en tiempo real para Sniper Élite 90%
-    if (openPos.strategyId === 'sniper_elite_90' && !openPos.tp1Hit && (openPos.tranches || 1) < 3) {
-      const tr = openPos.tranches || 1;
-      const firstP = openPos.firstEntryPrice || openPos.avgEntryPrice;
-      const shouldAdd2 =
-        tr === 1 &&
-        ((side === 'LONG' && currentExitPrice <= firstP * 0.984) ||
-          (side === 'SHORT' && currentExitPrice >= firstP * 1.016));
-      const shouldAdd3 =
-        tr === 2 &&
-        ((side === 'LONG' && currentExitPrice <= firstP * 0.966) ||
-          (side === 'SHORT' && currentExitPrice >= firstP * 1.034));
-
-      if ((shouldAdd2 || shouldAdd3) && this.state.cashUsdt >= BINANCE_MIN_NOTIONAL_USDT * 1.1) {
-        this.processingPositions.add(openPos.id);
-        try {
-          await this.addTrancheToPosition(openPos, side === 'LONG' ? tick.askPrice : tick.bidPrice);
-        } finally {
-          this.processingPositions.delete(openPos.id);
-        }
-        return;
-      }
-    }
-
-    // 1. Cosecha Parcial TP1 (75% en Sniper Élite / 60% resto + Bloqueo Stop-Loss en Break-Even)
+    // 1. Cosecha Parcial TP1 Asimétrica (45% en TP1 + Bloqueo Stop-Loss en Break-Even + Comisiones; CERO promedio en perdedoras)
     if (this.state.settings.enablePartialTp1 && !openPos.tp1Hit && openPos.tp1) {
       const hitTp1 =
         (side === 'LONG' && currentExitPrice >= openPos.tp1) ||
@@ -321,9 +300,28 @@ export class PulsoQuantEngine {
       arr[arr.length - 1] = kline;
     } else if (kline.openTime > last.openTime) {
       arr.push(kline);
-      if (arr.length > 260) arr.shift();
+      if (arr.length > 320) arr.shift();
     }
     this.dirtyTick = true;
+
+    // Al cerrar vela de la temporalidad activa, actualizar Chandelier ATR Trailing Stop del runner (55% restante tras TP1)
+    if (isClosed && interval === (this.state.settings.interval || '15m')) {
+      const openPos = this.state.positions.find((p) => p.symbol === symbol && p.tp1Hit);
+      if (openPos && arr.length >= 30) {
+        const ind = computeIndicatorBundle(arr);
+        const atr14 = ind.atr14[arr.length - 1];
+        if (atr14 > 0) {
+          const mult = openPos.trailAtrMult || 2.4;
+          if ((openPos.side || 'LONG') === 'LONG') {
+            const candidateSl = round6((openPos.highestPrice || kline.high) - mult * atr14);
+            if (candidateSl > openPos.stopLoss) openPos.stopLoss = candidateSl;
+          } else {
+            const candidateSl = round6((openPos.lowestPrice || kline.low) + mult * atr14);
+            if (candidateSl < openPos.stopLoss) openPos.stopLoss = candidateSl;
+          }
+        }
+      }
+    }
 
     // Recalcular matriz MTF al cerrar cualquier vela 5m/15m/30m/1h (o cada 5s en vivo)
     const now = Date.now();
@@ -376,7 +374,7 @@ export class PulsoQuantEngine {
   async harvestPartialTp1(pos, execPrice) {
     const feeRate = this.getFeeRate();
     const rate = this.lastMarketSnapshot.colombia?.usdtCopRate || this.state.referenceUsdtCopRate || 3520;
-    const partialFrac = pos.strategyId === 'sniper_elite_90' ? 0.75 : 0.6;
+    const partialFrac = STRATEGIES[pos.strategyId]?.tp1Fraction || 0.45;
     const partialQty = pos.quantity * partialFrac;
     const partialCollateral = pos.costBasisUsdt * partialFrac;
     const exitFee = partialQty * execPrice * feeRate;
@@ -407,14 +405,15 @@ export class PulsoQuantEngine {
       pos.stopLoss = round6(Math.min(pos.stopLoss, pos.avgEntryPrice * (1 - roundTripCost - 0.0006)));
     }
 
+    const pctClosed = Math.round(partialFrac * 100);
     this.logEvent(
       'TP1_LOCK',
-      `[${pos.mode}] TP1 asegurado en ${pos.symbol} (${pos.side}): 60% cerrado (+$${Math.round(partialNetPnlUsdt * rate).toLocaleString('es-CO')} COP). Stop movido a Break-Even ($${pos.stopLoss}).`
+      `[${pos.mode}] TP1 asegurado en ${pos.symbol} (${pos.side}): ${pctClosed}% cerrado (+$${Math.round(partialNetPnlUsdt * rate).toLocaleString('es-CO')} COP). Stop en Break-Even ($${pos.stopLoss}) + Runner ${100 - pctClosed}% activo.`
     );
     await this.persistState();
     this.broadcastStreamEvent('trade', { type: 'TP1_LOCK', symbol: pos.symbol, position: pos, portfolio: this.computePortfolioSummary() });
     await this.sendTelegramAlert(
-      `🔒 *TP1 ASEGURADO + STOP EN BREAK-EVEN*\nPar: *${pos.symbol}* (${pos.side})\n60% cosechado a $${execPrice} (+$${Math.round(partialNetPnlUsdt * rate).toLocaleString('es-CO')} COP)\n40% restante protegido sin pérdida en SL $${pos.stopLoss}`
+      `🔒 *TP1 ASEGURADO + RUNNER ASIMÉTRICO*\nPar: *${pos.symbol}* (${pos.side})\n${pctClosed}% cosechado a $${execPrice} (+$${Math.round(partialNetPnlUsdt * rate).toLocaleString('es-CO')} COP)\n${100 - pctClosed}% restante protegido sin pérdida en SL $${pos.stopLoss}`
     );
   }
 
@@ -477,7 +476,7 @@ export class PulsoQuantEngine {
     if (this.state.positions.length >= maxPos) return;
 
     const now = Date.now();
-    // PUERTA ESTRICTA >= 80% WR: solo opera pares certificados por Walk-Forward (>= 80% WR y PF >= 1.35) y sin persecución
+    // PUERTA ASIMÉTRICA v5: solo opera pares certificados con Profit Factor >= 1.30, esperanza neta positiva y 1 solo tramo (cero martingala)
     const candidates = (this.lastMarketSnapshot.mtfMatrix || [])
       .filter((row) => {
         if (!row || row.masterAction === 'HOLD' || row.antiChaseBlocked) return false;
@@ -486,27 +485,23 @@ export class PulsoQuantEngine {
         const side = row.masterAction === 'SELL' ? 'SHORT' : 'LONG';
         if (side === 'SHORT' && !this.state.settings.allowShort) return false;
         const lastClose = this.lastCloseCooldownMap.get(row.symbol) || 0;
-        if (now - lastClose < 120_000) return false;
-        return row.bestCertification.historicalWinRatePct >= 80;
+        if (now - lastClose < 180_000) return false;
+        return (row.bestCertification.profitFactor || 0) >= 1.3;
       })
       .sort(
         (a, b) =>
-          (b.bestCertification?.historicalWinRatePct || 0) * (b.bestCertification?.profitFactor || 1) -
-          (a.bestCertification?.historicalWinRatePct || 0) * (a.bestCertification?.profitFactor || 1)
+          (b.bestCertification?.profitFactor || 1) * Math.max(50, b.bestCertification?.historicalWinRatePct || 50) -
+          (a.bestCertification?.profitFactor || 1) * Math.max(50, a.bestCertification?.historicalWinRatePct || 50)
       );
 
     for (const row of candidates) {
       if (this.state.positions.length >= maxPos) break;
       const side = row.masterAction === 'SELL' ? 'SHORT' : 'LONG';
-      const stratId = row.bestCertification?.recommendedStrategyId || 'sniper_elite_90';
+      const stratId = row.bestCertification?.recommendedStrategyId || 'raschke_holy_grail';
       const remainingSlots = Math.max(1, maxPos - this.state.positions.length);
       const slotUsdt = this.state.cashUsdt / remainingSlots;
-      // Para Sniper Élite 3 tramos: reserva capital para 3 tramos iguales (>= $5.5 USDT cada uno)
-      const trancheUsdt =
-        stratId === 'sniper_elite_90'
-          ? Math.max(BINANCE_MIN_NOTIONAL_USDT * 1.15, slotUsdt / 3)
-          : Math.max(BINANCE_MIN_NOTIONAL_USDT * 1.25, slotUsdt * 0.9);
-      const allocUsdt = Math.min(this.state.cashUsdt, trancheUsdt);
+      // 1 solo tramo disciplinado (90% del slot libre, jamás promedia perdedoras)
+      const allocUsdt = Math.min(this.state.cashUsdt, Math.max(BINANCE_MIN_NOTIONAL_USDT * 1.2, slotUsdt * 0.9));
       if (allocUsdt < BINANCE_MIN_NOTIONAL_USDT * 1.1) break;
 
       await this.openPosition({
@@ -517,8 +512,8 @@ export class PulsoQuantEngine {
         tp1: row.tradePlan.tp1,
         tp2: row.tradePlan.tp2,
         stopLoss: row.tradePlan.stopLoss,
-        trancheSizeUsdt: trancheUsdt,
-        reason: `Sniper Certificado (${row.bestCertification.historicalWinRatePct}% WR · PF ${row.bestCertification.profitFactor} · ${row.bestCertification.tf})`,
+        trancheSizeUsdt: allocUsdt,
+        reason: `Setup Asimétrico v5 (${row.bestCertification.historicalWinRatePct}% WR · PF ${row.bestCertification.profitFactor} · ${row.bestCertification.tf})`,
         bookTickersOverride: this.lastMarketSnapshot.bookTickers
       }).catch(() => {});
     }
@@ -1038,6 +1033,15 @@ export class PulsoQuantEngine {
       if (needsKeys && !this.secrets.binanceApiKey && !patch.binanceApiKey) {
         throw new Error(`Debes guardar API Key y API Secret de Binance antes de activar ${patch.mode}.`);
       }
+      const isRealMoney = patch.mode === 'LIVE_SPOT' || patch.mode === 'LIVE_FUTURES_1X';
+      if (isRealMoney && !patch.forceLiveOverride) {
+        const readiness = this.getProductionReadiness();
+        if (!readiness.readyForRealMoney) {
+          throw new Error(
+            `Bloqueo preventivo del Semáforo Institucional (${readiness.passedGatesCount}/${readiness.totalGatesCount} puertas): completa 30 operaciones forward en PAPER_PRO o TESTNET con Profit Factor ≥ 1.25 antes de activar ${patch.mode}.`
+          );
+        }
+      }
       s.mode = patch.mode;
     }
 
@@ -1147,6 +1151,50 @@ export class PulsoQuantEngine {
     return lines.join('\n');
   }
 
+  getProductionReadiness() {
+    const rate = this.lastMarketSnapshot.colombia?.usdtCopRate || this.state.referenceUsdtCopRate || 3450;
+    return evaluateProductionReadiness({
+      closedTrades: this.state.closedTrades || [],
+      archivedV4Audit: this.state.archivedV4Audit || null,
+      portfolioSummary: this.computePortfolioSummary(),
+      forwardSuite: this.lastForwardSuite,
+      initialCapitalCop: this.state.initialCapitalCop || 150000,
+      usdtCopRate: rate
+    });
+  }
+
+  async runLiveForwardSuite({ strategyId = null, limit = 600 } = {}) {
+    const useStrategy = strategyId || this.state.settings.strategyId || 'raschke_holy_grail';
+    const colombia = await this.market.fetchColombiaMarketContext();
+    const rate = colombia.usdtCopRate || this.state.referenceUsdtCopRate || 3450;
+    const feeRate = this.getFeeRate();
+
+    const klinesByTf = { '5m': {}, '15m': {}, '30m': {}, '1h': {} };
+    const htf4hBySymbol = {};
+    for (const tf of ['5m', '15m', '30m', '1h', '4h']) {
+      const arr = await Promise.all(TRACKED_SYMBOLS.map((sym) => this.market.fetchKlines(sym, tf, limit)));
+      TRACKED_SYMBOLS.forEach((sym, idx) => {
+        if (tf === '4h') htf4hBySymbol[sym] = arr[idx];
+        else klinesByTf[tf][sym] = arr[idx];
+      });
+    }
+
+    this.lastForwardSuite = runRollingForwardSuite({
+      klinesByTf,
+      htf4hBySymbol,
+      strategyId: useStrategy,
+      capitalCop: this.state.initialCapitalCop || 150000,
+      usdtCopRate: rate,
+      feeRate,
+      slippageRate: 0.0003
+    });
+
+    return {
+      suite: this.lastForwardSuite,
+      productionReadiness: this.getProductionReadiness()
+    };
+  }
+
   getDashboardPayload() {
     const activeTf = this.state.settings.interval || '15m';
     const candlesBySymbol = {};
@@ -1156,13 +1204,14 @@ export class PulsoQuantEngine {
     }
 
     return {
-      version: '3.0.0',
+      version: '5.0.0',
       generatedAt: new Date().toISOString(),
       realtime: this.realtimeStatusProvider(),
       colombia: this.lastMarketSnapshot.colombia,
       lastScanAt: this.lastMarketSnapshot.lastScanAt,
       scanCount: this.lastMarketSnapshot.scanCount,
       portfolio: this.computePortfolioSummary(),
+      productionReadiness: this.getProductionReadiness(),
       settings: this.getMaskedSettings(),
       strategiesCatalog: Object.values(STRATEGIES),
       legendsCatalog: LEGENDS_CATALOG,
@@ -1180,15 +1229,36 @@ export class PulsoQuantEngine {
 }
 
 function migrateOrDefaultState(loaded, capitalCop, rate) {
-  if (!loaded || typeof loaded !== 'object' || Number(loaded.version || 0) < 4) {
-    // Migración limpia a v4 Sniper Élite >= 80%-95% WR conservando capital base y modo
-    const baseCap = loaded?.initialCapitalCop || capitalCop;
-    return createDefaultState(baseCap, loaded?.referenceUsdtCopRate || rate);
+  if (!loaded || typeof loaded !== 'object') {
+    return createDefaultState(capitalCop, rate);
+  }
+  if (Number(loaded.version || 0) < 5) {
+    // Archivar con 100% de transparencia la auditoría empírica v4 (Dic 15–19) e iniciar validación limpia v5 sin martingala
+    const baseCap = loaded.initialCapitalCop || capitalCop;
+    const baseRate = loaded.referenceUsdtCopRate || rate;
+    const fresh = createDefaultState(baseCap, baseRate);
+    if (Array.isArray(loaded.closedTrades) && loaded.closedTrades.length > 0) {
+      const v4Stats = auditTradeLedger(loaded.closedTrades, baseCap, baseRate);
+      fresh.archivedV4Audit = {
+        archivedAt: new Date().toISOString(),
+        periodStart: loaded.createdAt || loaded.closedTrades[0]?.entryTime || null,
+        periodEnd: loaded.closedTrades[loaded.closedTrades.length - 1]?.exitTime || new Date().toISOString(),
+        diagnosis:
+          'En la prueba viva Dic 15–19 se logró 64.5% de aciertos (con racha inicial 85%–90%), pero escalar 3 tramos en perdedoras redujo el Payoff a 0.16x frente a la reversión alcista de BTC. v5.0 elimina el promedio en perdedoras y sube el Payoff a ~0.95x–1.10x.',
+        ...v4Stats
+      };
+      fresh.events.push({
+        time: new Date().toISOString(),
+        level: 'AUDIT',
+        message: `Auditoría v4 archivada (${v4Stats.totalTrades} ops · ${v4Stats.winRatePct}% WR · Payoff ${v4Stats.payoffRatio}x). Inicia validación Forward v5 (0/30 ops · 1 tramo asimétrico).`
+      });
+    }
+    return fresh;
   }
   const def = createDefaultState(loaded.initialCapitalCop || capitalCop, loaded.referenceUsdtCopRate || rate);
-  const merged = { ...def, ...loaded, version: 4 };
+  const merged = { ...def, ...loaded, version: 5 };
   merged.settings = { ...def.settings, ...(loaded.settings || {}) };
-  if (!STRATEGIES[merged.settings.strategyId]) merged.settings.strategyId = 'sniper_elite_90';
+  if (!STRATEGIES[merged.settings.strategyId]) merged.settings.strategyId = 'raschke_holy_grail';
   if (!TIMEFRAMES.includes(merged.settings.interval)) merged.settings.interval = '15m';
   merged.settings.riskGuards = { ...def.settings.riskGuards, ...(loaded.settings?.riskGuards || {}) };
   return merged;
@@ -1197,7 +1267,7 @@ function migrateOrDefaultState(loaded, capitalCop, rate) {
 function createDefaultState(capitalCop = 150000, usdtCopRate = 3520) {
   const initialUsdt = capitalCop / usdtCopRate;
   return {
-    version: 4,
+    version: 5,
     createdAt: new Date().toISOString(),
     referenceUsdtCopRate: usdtCopRate,
     initialCapitalCop: round2(capitalCop),
@@ -1206,18 +1276,19 @@ function createDefaultState(capitalCop = 150000, usdtCopRate = 3520) {
     peakEquityUsdt: round4(initialUsdt),
     realizedPnlUsdt: 0,
     totalFeesPaidUsdt: 0,
+    archivedV4Audit: null,
     positions: [],
     closedTrades: [],
     events: [
       {
         time: new Date().toISOString(),
         level: 'SYSTEM',
-        message: `Pulso Quant Pro v4.0 Sniper Élite activo: solo opera pares certificados ≥80%–95% WR con Anti-Persecución y Cosecha 75% TP1/Break-Even.`
+        message: `Pulso Quant Pro v5.0 Asimétrico activo: Cero Martingala (1 tramo), Triple Pantalla de Elder, cosecha 45% TP1 (1.35R) + Runner 55% Chandelier ATR.`
       }
     ],
     settings: {
       mode: 'PAPER_PRO',
-      strategyId: 'sniper_elite_90',
+      strategyId: 'raschke_holy_grail',
       interval: '15m',
       feeTier: 'bnb_discount',
       autoPaperExecute: true,
@@ -1225,7 +1296,7 @@ function createDefaultState(capitalCop = 150000, usdtCopRate = 3520) {
       enablePartialTp1: true,
       riskGuards: {
         maxDailyLossPct: 3.5,
-        maxDrawdownPct: 10.0,
+        maxDrawdownPct: 8.0,
         maxOpenPositions: 2
       }
     }

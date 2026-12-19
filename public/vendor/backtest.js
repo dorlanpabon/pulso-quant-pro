@@ -1,14 +1,17 @@
 /**
- * Motor de Backtest Walk-Forward v3.0 (60% In-Sample / 40% Out-of-Sample)
- * Soporta operación Bidireccional (LONG + SHORT 1x) y Cosecha Parcial TP1 (60% + Break-Even Lock).
+ * Motor de Backtest Walk-Forward v5.0 (60% In-Sample / 40% Out-of-Sample)
+ * - Ejecución intra-vela 100% conservadora (verifica Stop-Loss ANTES que TP1/TP2 en la misma vela).
+ * - Sin sesgo de barra única: el bloqueo Break-Even tras TP1 protege a partir de la vela siguiente.
+ * - Soporta filtro Triple Pantalla de Elder (`htfCandles`) con cero look-ahead bias y cero martingala.
  */
 
 import { computeIndicatorBundle } from './indicators.js';
-import { evaluateStrategyAt, STRATEGIES, STRATEGY_IDS } from './strategies.js';
+import { evaluateStrategyAt, getHigherTimeframeBias, STRATEGIES, STRATEGY_IDS } from './strategies.js';
 import { BINANCE_MIN_NOTIONAL_USDT } from './fees.js';
 
 export function runBacktest({
   candles,
+  htfCandles = null,
   symbol = 'BTCUSDT',
   interval = '15m',
   strategyId = 'sniper_elite_90',
@@ -36,6 +39,7 @@ export function runBacktest({
   }
 
   const bundle = computeIndicatorBundle(candles);
+  const htfBundle = Array.isArray(htfCandles) && htfCandles.length >= 60 ? computeIndicatorBundle(htfCandles) : null;
   const warmupEnd = 200;
   const evalBars = candles.length - warmupEnd;
   const splitIndex = warmupEnd + Math.floor(evalBars * 0.6);
@@ -57,16 +61,81 @@ export function runBacktest({
   const buyAndHoldReturnPct = bhStartPrice > 0 ? ((bhEndPrice - bhStartPrice) / bhStartPrice) * 100 : 0;
   const curveStep = Math.max(1, Math.floor(evalBars / 120));
 
+  const closeFullPosition = (candle, i, refExit, exitType, reason) => {
+    const execPrice =
+      position.side === 'LONG' ? refExit * (1 - slippageRate) : refExit * (1 + slippageRate);
+    const exitFee = position.quantity * execPrice * feeRate;
+
+    let returnedUsdt;
+    if (position.side === 'LONG') {
+      returnedUsdt = Math.max(0, position.quantity * execPrice - exitFee);
+    } else {
+      const grossPnl = (position.avgEntryPrice - execPrice) * position.quantity;
+      returnedUsdt = Math.max(0, position.costBasisUsdt + grossPnl - exitFee);
+    }
+
+    cashUsdt += returnedUsdt;
+    totalFeesUsdt += exitFee;
+
+    const finalLegPnlUsdt = returnedUsdt - position.costBasisUsdt;
+    const totalCyclePnlUsdt = (position.partialRealizedUsdt || 0) + finalLegPnlUsdt;
+    const totalCyclePnlCop = totalCyclePnlUsdt * safeRate;
+    const pnlPct = position.initialCostBasisUsdt > 0 ? (totalCyclePnlUsdt / position.initialCostBasisUsdt) * 100 : 0;
+
+    trades.push({
+      id: `BT-${trades.length + 1}`,
+      symbol,
+      side: position.side,
+      strategyId,
+      subStrategy: position.strategyId,
+      phase: i < splitIndex ? 'IN_SAMPLE' : 'OUT_OF_SAMPLE',
+      entryTime: position.entryTime,
+      exitTime: candle.closeTime || candle.openTime,
+      entryPrice: round6(position.avgEntryPrice),
+      exitPrice: round6(execPrice),
+      quantity: round6(position.quantity),
+      tp1Hit: position.tp1Hit,
+      feesUsdt: round4(position.entryFeesUsdt + (position.partialFeesUsdt || 0) + exitFee),
+      netPnlUsdt: round4(totalCyclePnlUsdt),
+      netPnlCop: round2(totalCyclePnlCop),
+      pnlPct: round4(pnlPct),
+      exitType,
+      reason
+    });
+
+    position = null;
+  };
+
   for (let i = warmupEnd; i < candles.length; i++) {
     const candle = candles[i];
+    const barTs = candle.closeTime ?? candle.openTime;
+    const htfBias = htfBundle ? getHigherTimeframeBias(htfCandles, htfBundle, barTs) : 'NEUTRAL';
 
-    // 0. Cosecha Parcial TP1 (60% de la posición + mover Stop-Loss a Break-Even + Comisiones)
-    if (position && enablePartialTp1 && !position.tp1Hit && position.tp1 && position.strategyId !== 'smart_grid_dca') {
+    if (position) {
+      position.tp1JustHitBar = false;
+      // 0A. REGLA CONSERVADORA: Verificar Stop-Loss ANTES que TP1/TP2 en la misma vela
+      const hitLongSl = position.side === 'LONG' && position.stopLoss && candle.low <= position.stopLoss;
+      const hitShortSl = position.side === 'SHORT' && position.stopLoss && candle.high >= position.stopLoss;
+      if (hitLongSl || hitShortSl) {
+        closeFullPosition(
+          candle,
+          i,
+          position.stopLoss,
+          position.tp1Hit ? 'TRAILING_BE_PROFIT' : 'STOP_LOSS',
+          position.tp1Hit
+            ? 'Runner cerrado en Break-Even / Trailing Stop asegurando ganancia.'
+            : 'Stop-Loss ATR ejecutado.'
+        );
+      }
+    }
+
+    // 0B. Cosecha Parcial TP1 (45% de la posición + bloqueo Break-Even para las velas siguientes)
+    if (position && enablePartialTp1 && !position.tp1Hit && position.tp1) {
       const hitLongTp1 = position.side === 'LONG' && candle.high >= position.tp1;
       const hitShortTp1 = position.side === 'SHORT' && candle.low <= position.tp1;
 
       if (hitLongTp1 || hitShortTp1) {
-        const partialFrac = position.strategyId === 'sniper_elite_90' ? 0.75 : 0.6;
+        const partialFrac = position.tp1Fraction || strategyMeta.tp1Fraction || 0.45;
         const partialQty = position.quantity * partialFrac;
         const partialCollateral = position.costBasisUsdt * partialFrac;
         const execPrice =
@@ -90,13 +159,22 @@ export function runBacktest({
         position.partialRealizedUsdt = (position.partialRealizedUsdt || 0) + partialNetPnlUsdt;
         position.partialFeesUsdt = (position.partialFeesUsdt || 0) + exitFee;
         position.tp1Hit = true;
+        position.tp1JustHitBar = true;
 
-        // Bloqueo inmediato de Stop-Loss en Break-Even + Comisiones
         if (position.side === 'LONG') {
-          position.stopLoss = Math.max(position.stopLoss, position.avgEntryPrice * (1 + roundTripCost + 0.0006));
+          position.stopLoss = Math.max(position.stopLoss, position.avgEntryPrice * (1 + roundTripCost + 0.0005));
         } else {
-          position.stopLoss = Math.min(position.stopLoss, position.avgEntryPrice * (1 - roundTripCost - 0.0006));
+          position.stopLoss = Math.min(position.stopLoss, position.avgEntryPrice * (1 - roundTripCost - 0.0005));
         }
+      }
+    }
+
+    // 0C. Si la misma vela alcanzó TP2 tras TP1, cerrar runner completo en TP2
+    if (position && position.tp2) {
+      const hitLongTp2 = position.side === 'LONG' && candle.high >= position.tp2;
+      const hitShortTp2 = position.side === 'SHORT' && candle.low <= position.tp2;
+      if (hitLongTp2 || hitShortTp2) {
+        closeFullPosition(candle, i, position.tp2, 'TAKE_PROFIT_2', 'Objetivo asimétrico TP2 alcanzado.');
       }
     }
 
@@ -108,21 +186,19 @@ export function runBacktest({
       position,
       feeRate,
       slippageRate,
-      allowShort
+      allowShort,
+      htfBias
     });
 
     if (position && sig.action === 'HOLD') {
       if (sig.updatedStopLoss != null) position.stopLoss = sig.updatedStopLoss;
       if (sig.updatedHighestPrice != null) position.highestPrice = sig.updatedHighestPrice;
       if (sig.updatedLowestPrice != null) position.lowestPrice = sig.updatedLowestPrice;
-    }
-
-    // 1. Abrir posición nueva (LONG o SHORT 1x)
-    if (!position && (sig.action === 'BUY' || sig.action === 'SELL_SHORT')) {
+    } else if (position && sig.action === 'SELL') {
+      closeFullPosition(candle, i, sig.exitPrice || candle.close, sig.exitType || 'SELL', sig.reason);
+    } else if (!position && (sig.action === 'BUY' || sig.action === 'SELL_SHORT')) {
       const side = sig.action === 'SELL_SHORT' ? 'SHORT' : 'LONG';
-      const maxTranches = sig.maxTranches || strategyMeta.maxTranches || 1;
-      const desiredUsdt = maxTranches > 1 ? cashUsdt / maxTranches : cashUsdt * 0.92;
-      const allocUsdt = Math.min(cashUsdt, Math.max(desiredUsdt, Math.min(cashUsdt, BINANCE_MIN_NOTIONAL_USDT * 1.15)));
+      const allocUsdt = Math.min(cashUsdt, Math.max(cashUsdt * 0.92, Math.min(cashUsdt, BINANCE_MIN_NOTIONAL_USDT * 1.15)));
 
       if (allocUsdt >= BINANCE_MIN_NOTIONAL_USDT) {
         const execPrice = side === 'LONG' ? candle.close * (1 + slippageRate) : candle.close * (1 - slippageRate);
@@ -147,99 +223,20 @@ export function runBacktest({
           partialRealizedUsdt: 0,
           partialFeesUsdt: 0,
           tranches: 1,
-          maxTranches,
+          maxTranches: 1,
+          tp1Fraction: sig.tp1Fraction || strategyMeta.tp1Fraction || 0.45,
+          trailAtrMult: sig.trailAtrMult || 2.4,
+          maxBars: sig.maxBars || 48,
           tp1: sig.tp1,
           tp2: sig.tp2 || sig.takeProfit,
           tp1Hit: false,
+          tp1JustHitBar: false,
           stopLoss: sig.stopLoss,
           highestPrice: candle.high,
           lowestPrice: candle.low,
           phase: i < splitIndex ? 'IN_SAMPLE' : 'OUT_OF_SAMPLE'
         };
       }
-    }
-    // 2. Añadir tramo en Cesta 3 Tramos (LONG o SHORT)
-    else if (position && sig.action === 'ADD_TRANCHE') {
-      const rem = Math.max(1, (position.maxTranches || 3) - position.tranches);
-      const allocUsdt = cashUsdt / rem;
-      if (allocUsdt >= BINANCE_MIN_NOTIONAL_USDT) {
-        const execPrice =
-          position.side === 'LONG' ? candle.close * (1 + slippageRate) : candle.close * (1 - slippageRate);
-        const feeUsdt = allocUsdt * feeRate;
-        const addedQty = (allocUsdt - feeUsdt) / execPrice;
-        cashUsdt -= allocUsdt;
-        totalFeesUsdt += feeUsdt;
-
-        const newQty = position.quantity + addedQty;
-        position.avgEntryPrice = (position.avgEntryPrice * position.quantity + execPrice * addedQty) / newQty;
-        position.quantity = newQty;
-        position.costBasisUsdt += allocUsdt;
-        position.initialCostBasisUsdt += allocUsdt;
-        position.entryFeesUsdt += feeUsdt;
-        position.tranches += 1;
-
-        if (position.strategyId === 'sniper_elite_90') {
-          const targetMove = Math.max(0.0068, 2.9 * roundTripCost);
-          position.tp1 =
-            position.side === 'LONG'
-              ? position.avgEntryPrice * (1 + targetMove)
-              : position.avgEntryPrice * (1 - targetMove);
-          position.tp2 =
-            position.side === 'LONG'
-              ? position.avgEntryPrice * (1 + targetMove * 2.0)
-              : position.avgEntryPrice * (1 - targetMove * 2.0);
-          position.stopLoss =
-            position.side === 'LONG' ? position.avgEntryPrice * 0.964 : position.avgEntryPrice * 1.036;
-        } else {
-          position.stopLoss = position.avgEntryPrice * 0.92;
-        }
-      }
-    }
-    // 3. Cerrar posición (final o runner 40%)
-    else if (position && sig.action === 'SELL') {
-      const refExit = sig.exitPrice || candle.close;
-      const execPrice =
-        position.side === 'LONG' ? refExit * (1 - slippageRate) : refExit * (1 + slippageRate);
-      const exitFee = position.quantity * execPrice * feeRate;
-
-      let returnedUsdt;
-      if (position.side === 'LONG') {
-        returnedUsdt = Math.max(0, position.quantity * execPrice - exitFee);
-      } else {
-        const grossPnl = (position.avgEntryPrice - execPrice) * position.quantity;
-        returnedUsdt = Math.max(0, position.costBasisUsdt + grossPnl - exitFee);
-      }
-
-      cashUsdt += returnedUsdt;
-      totalFeesUsdt += exitFee;
-
-      const finalLegPnlUsdt = returnedUsdt - position.costBasisUsdt;
-      const totalCyclePnlUsdt = (position.partialRealizedUsdt || 0) + finalLegPnlUsdt;
-      const totalCyclePnlCop = totalCyclePnlUsdt * safeRate;
-      const pnlPct = position.initialCostBasisUsdt > 0 ? (totalCyclePnlUsdt / position.initialCostBasisUsdt) * 100 : 0;
-
-      trades.push({
-        id: `BT-${trades.length + 1}`,
-        symbol,
-        side: position.side,
-        strategyId,
-        subStrategy: position.strategyId,
-        phase: i < splitIndex ? 'IN_SAMPLE' : 'OUT_OF_SAMPLE',
-        entryTime: position.entryTime,
-        exitTime: candle.closeTime || candle.openTime,
-        entryPrice: round6(position.avgEntryPrice),
-        exitPrice: round6(execPrice),
-        quantity: round6(position.quantity),
-        tp1Hit: position.tp1Hit,
-        feesUsdt: round4(position.entryFeesUsdt + (position.partialFeesUsdt || 0) + exitFee),
-        netPnlUsdt: round4(totalCyclePnlUsdt),
-        netPnlCop: round2(totalCyclePnlCop),
-        pnlPct: round4(pnlPct),
-        exitType: sig.exitType || 'SELL',
-        reason: sig.reason
-      });
-
-      position = null;
     }
 
     // Valoración mark-to-market exacta
@@ -273,7 +270,6 @@ export function runBacktest({
     }
   }
 
-  // Valoración final
   const lastClose = candles[candles.length - 1].close;
   let endOpenUsdt = 0;
   if (position) {
@@ -303,25 +299,25 @@ export function runBacktest({
   let verdict = 'RECHAZADA_PERDEDORA';
   let verdictLabel = 'Rechazada (pierde tras comisiones)';
   if (
-    netReturnPct > 0.3 &&
+    netReturnPct > 0.25 &&
     outOfSampleStats.netReturnPct >= 0 &&
-    summaryAll.profitFactor >= 1.2 &&
+    summaryAll.profitFactor >= 1.25 &&
     summaryAll.totalTrades >= 2
   ) {
     verdict = 'APROBADA_PARA_OPERAR';
-    verdictLabel = 'Aprobada (rentable Out-of-Sample)';
+    verdictLabel = 'Aprobada (esperanza positiva Out-of-Sample)';
   } else if (netReturnPct > 0 || outOfSampleStats.netReturnPct > 0) {
     verdict = 'PRECAUCION';
     verdictLabel = 'Precaución (margen ajustado)';
   }
 
   const quantScore = round2(
-    outOfSampleStats.netReturnPct * 2.2 +
-      netReturnPct * 1.4 +
-      Math.min(4.0, summaryAll.profitFactor) * 4.5 +
-      summaryAll.winRatePct * 0.1 -
-      maxDrawdownPct * 0.85 -
-      (summaryAll.totalTrades < 2 ? 8 : 0)
+    outOfSampleStats.netReturnPct * 2.3 +
+      netReturnPct * 1.5 +
+      Math.min(4.5, summaryAll.profitFactor) * 4.8 +
+      summaryAll.winRatePct * 0.08 -
+      maxDrawdownPct * 0.9 -
+      (summaryAll.totalTrades < 2 ? 10 : 0)
   );
 
   return {
@@ -345,6 +341,9 @@ export function runBacktest({
     losingTrades: summaryAll.losingTrades,
     winRatePct: summaryAll.winRatePct,
     profitFactor: summaryAll.profitFactor,
+    payoffRatio: summaryAll.payoffRatio,
+    avgWinCop: summaryAll.avgWinCop,
+    avgLossCop: summaryAll.avgLossCop,
     expectancyCop: summaryAll.expectancyCop,
     maxDrawdownPct: round2(maxDrawdownPct),
     sharpeRatio: round2(sharpeRatio),
@@ -362,6 +361,7 @@ export function runBacktest({
 
 export function runTournament({
   klinesBySymbol,
+  htfKlinesBySymbol = null,
   strategyIds = STRATEGY_IDS,
   interval = '15m',
   capitalCop = 150000,
@@ -373,10 +373,12 @@ export function runTournament({
 }) {
   const results = [];
   for (const [symbol, candles] of Object.entries(klinesBySymbol || {})) {
+    const htfCandles = htfKlinesBySymbol?.[symbol] || null;
     for (const strategyId of strategyIds) {
       results.push(
         runBacktest({
           candles,
+          htfCandles,
           symbol,
           interval,
           strategyId,
@@ -420,6 +422,7 @@ export function runTournament({
       outOfSampleReturnPct: r.outOfSample.netReturnPct,
       outOfSampleWinRatePct: r.outOfSample.winRatePct,
       profitFactor: r.profitFactor,
+      payoffRatio: r.payoffRatio,
       maxDrawdownPct: r.maxDrawdownPct,
       buyAndHoldReturnPct: r.buyAndHoldReturnPct,
       totalFeesCop: r.totalFeesCop,
@@ -431,7 +434,7 @@ export function runTournament({
   };
 }
 
-function summarizeTrades(trades, capitalCop) {
+export function summarizeTrades(trades, capitalCop) {
   const totalTrades = trades.length;
   if (totalTrades === 0) {
     return {
@@ -442,6 +445,9 @@ function summarizeTrades(trades, capitalCop) {
       netPnlCop: 0,
       netReturnPct: 0,
       profitFactor: 0,
+      avgWinCop: 0,
+      avgLossCop: 0,
+      payoffRatio: 0,
       expectancyCop: 0
     };
   }
@@ -458,15 +464,22 @@ function summarizeTrades(trades, capitalCop) {
       grossLoss += Math.abs(t.netPnlCop);
     }
   }
+  const losses = totalTrades - wins;
+  const avgWinCop = wins > 0 ? grossWin / wins : 0;
+  const avgLossCop = losses > 0 ? grossLoss / losses : 0;
   const profitFactor = grossLoss > 0 ? grossWin / grossLoss : grossWin > 0 ? 9.99 : 0;
+  const payoffRatio = avgLossCop > 0 ? avgWinCop / avgLossCop : avgWinCop > 0 ? 9.99 : 0;
   return {
     totalTrades,
     winningTrades: wins,
-    losingTrades: totalTrades - wins,
+    losingTrades: losses,
     winRatePct: round2((wins / totalTrades) * 100),
     netPnlCop: round2(netPnlCop),
     netReturnPct: round2((netPnlCop / capitalCop) * 100),
     profitFactor: round2(profitFactor),
+    avgWinCop: round2(avgWinCop),
+    avgLossCop: round2(avgLossCop),
+    payoffRatio: round2(payoffRatio),
     expectancyCop: round2(netPnlCop / totalTrades)
   };
 }
@@ -501,6 +514,9 @@ function emptyBacktestResult({ symbol, interval, strategyId, strategyName, capit
     losingTrades: 0,
     winRatePct: 0,
     profitFactor: 0,
+    payoffRatio: 0,
+    avgWinCop: 0,
+    avgLossCop: 0,
     expectancyCop: 0,
     maxDrawdownPct: 0,
     sharpeRatio: 0,
@@ -527,34 +543,39 @@ function round6(v) {
 }
 
 /**
- * Certificación Walk-Forward rápida por par y temporalidad (exige >= 80% WR y PF >= 1.35).
+ * Certificación Walk-Forward v5 por par y temporalidad:
+ * Exige esperanza matemática positiva real (`profitFactor >= 1.30`, `netReturnPct > 0`, `outOfSample >= 0`)
+ * y cero martingala (`raschke_holy_grail` o `sniper_elite_90`).
  */
 export function certifySymbolTimeframe({
   candles,
+  htfCandles = null,
   symbol,
   interval = '15m',
   capitalCop = 150000,
   usdtCopRate = 3510,
   feeRate = 0.00075,
-  slippageRate = 0.0002,
+  slippageRate = 0.0003,
   allowShort = true
 }) {
   if (!Array.isArray(candles) || candles.length < 225) {
     return {
       certified: false,
-      recommendedStrategyId: 'sniper_elite_90',
-      recommendedShortName: 'Sniper Élite 90%',
+      recommendedStrategyId: 'raschke_holy_grail',
+      recommendedShortName: 'Raschke Santo Grial v5',
       historicalWinRatePct: 0,
       oosWinRatePct: 0,
       profitFactor: 0,
+      payoffRatio: 0,
       netReturnPct: 0,
       totalTrades: 0
     };
   }
 
-  const candidates = ['sniper_elite_90', 'dennis_turtle'].map((strategyId) =>
+  const candidates = ['raschke_holy_grail', 'sniper_elite_90'].map((strategyId) =>
     runBacktest({
       candles,
+      htfCandles,
       symbol,
       interval,
       strategyId,
@@ -567,19 +588,22 @@ export function certifySymbolTimeframe({
     })
   );
 
+  const isEligible = (r) =>
+    r.totalTrades >= 1 &&
+    r.netReturnPct > 0 &&
+    r.profitFactor >= 1.3 &&
+    r.outOfSample.netReturnPct >= 0 &&
+    (r.winRatePct >= 60 || r.profitFactor >= 1.75);
+
   candidates.sort((a, b) => {
-    const aCert = a.totalTrades >= 2 && a.winRatePct >= 80 && a.profitFactor >= 1.35 ? 1 : 0;
-    const bCert = b.totalTrades >= 2 && b.winRatePct >= 80 && b.profitFactor >= 1.35 ? 1 : 0;
+    const aCert = isEligible(a) ? 1 : 0;
+    const bCert = isEligible(b) ? 1 : 0;
     if (bCert !== aCert) return bCert - aCert;
     return b.quantScore - a.quantScore;
   });
 
   const best = candidates[0];
-  const certified =
-    best.totalTrades >= 2 &&
-    best.winRatePct >= 80 &&
-    best.profitFactor >= 1.35 &&
-    best.netReturnPct > 0;
+  const certified = isEligible(best);
 
   return {
     certified,
@@ -588,6 +612,7 @@ export function certifySymbolTimeframe({
     historicalWinRatePct: best.winRatePct,
     oosWinRatePct: best.outOfSample.winRatePct,
     profitFactor: best.profitFactor,
+    payoffRatio: best.payoffRatio,
     netReturnPct: best.netReturnPct,
     totalTrades: best.totalTrades
   };
