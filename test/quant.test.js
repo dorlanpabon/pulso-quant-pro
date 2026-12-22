@@ -31,7 +31,10 @@ import {
   evaluateOmegaAutonomousState,
   simulateOmegaMultiMonth,
   computeVolatilityTargetedSize,
-  FULL_UNIVERSE
+  computeOrderFlowMetrics,
+  computeAstraRingScore,
+  FULL_UNIVERSE,
+  TIER1_RADAR_GEMS
 } from '../src/autonomous-omega.js';
 import { scanTriangularArbitrage, resolveZeroFeeSpotSymbol } from '../src/binance.js';
 
@@ -244,12 +247,30 @@ test('omega v6 autónomo: Fuerza Relativa Transversal, Choppiness Gate, tamaño 
 
   const omega = evaluateOmegaAutonomousState({
     candles1hBySymbol,
+    globalRadar: { totalScanned: 3776, totalRejected: 3762, approvedCount: 14, rejectionRatePct: 99.63, topSurvivors: [] },
     equityUsdt: 45,
     usdtCopRate: 3450
   });
   assert.equal(omega.ready, true);
-  assert.equal(omega.leaders.length, 3);
-  assert.equal(omega.laggards.length, 3);
+  assert.ok(omega.leaders.length >= 3);
+  assert.ok(omega.laggards.length >= 3);
+  assert.equal(omega.ringTelemetry.length, FULL_UNIVERSE.length);
+  assert.ok(omega.ringTelemetry[0].ringScore >= 0 && omega.ringTelemetry[0].ringScore <= 99);
+
+  const oflow = computeOrderFlowMetrics(candles1hBySymbol.BTCUSDT, 250);
+  const ring = computeAstraRingScore({
+    side: 'LONG',
+    isClimax: false,
+    oflow,
+    sChop: 44,
+    adx: 28,
+    rsRankPct: 0.9,
+    htfAligned: true,
+    atrPct: 0.015,
+    spreadPct: 0.01
+  });
+  assert.ok(ring.total >= 64 && ring.total <= 99, 'Un líder limpio con flujo alcista debe superar Ring >= 64');
+  assert.equal(TIER1_RADAR_GEMS.length, 4);
 
   const multi = simulateOmegaMultiMonth({
     candles1hBySymbol,

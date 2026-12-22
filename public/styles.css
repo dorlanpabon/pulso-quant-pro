@@ -696,6 +696,26 @@ select:user-invalid {
   --label-8: "Meses Completos";
 }
 
+.ring-telemetry-block {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.table-wrapper-compact {
+  max-block-size: min(260px, 45vh);
+}
+
+.omega-ring-table {
+  --label-2: "Ring Score";
+  --label-3: "Flujo Taker / CVD 3h";
+  --label-4: "Ticket Ballenas";
+  --label-5: "Sell-Test Spread";
+  --label-6: "CHOP 14 / 4h";
+  --label-7: "Rol Fuerza";
+  --label-8: "Filtro Autónomo";
+}
+
 .winner-banner {
   display: flex;
   flex-wrap: wrap;

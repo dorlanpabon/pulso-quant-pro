@@ -848,16 +848,53 @@ async function loadProductionInfo() {
 function renderOmegaAutopilot(omega) {
   const headEl = document.getElementById('omega-regime-headline');
   const lineEl = document.getElementById('omega-leaders-line');
+  const radarEl = document.getElementById('omega-radar-rejection-line');
+  const rejPill = document.getElementById('omega-rejection-pill');
+  const ringTbody = document.getElementById('omega-ring-tbody');
   if (!headEl || !lineEl || !omega) return;
 
-  headEl.textContent = omega.globalRegimeLabel || 'Piloto Automático Omega v6 monitoreando 24/7';
+  headEl.textContent = omega.globalRegimeLabel || 'Piloto Automático Omega v6.1 + Astra Ring monitoreando 24/7';
   const leaders = (omega.leaders || []).join(', ') || '--';
   const laggards = (omega.laggards || []).join(', ') || '--';
   const activeCands = (omega.candidates || []).length;
   const carryTxt = omega.fundingCarryOpportunities?.length
     ? ` · Carry Delta-Neutral disponible: ${omega.fundingCarryOpportunities[0].symbol} (${omega.fundingCarryOpportunities[0].annualizedAprPct}% APR)`
     : '';
-  lineEl.textContent = `Top 3 Líderes Fuerza Relativa: ${leaders} · Top 3 Rezagados: ${laggards} · Señales autónomas listas ahora: ${activeCands}${carryTxt}`;
+  lineEl.textContent = `Líderes Fuerza Relativa: ${leaders} · Rezagados: ${laggards} · Señales autónomas aprobadas ahora: ${activeCands}${carryTxt}`;
+
+  const gr = omega.globalRadarSummary;
+  if (radarEl && gr?.totalScanned) {
+    const topSurv = (gr.topSurvivors || [])
+      .slice(0, 5)
+      .map((x) => `${x.symbol} (${x.priceChangePct >= 0 ? '+' : ''}${x.priceChangePct}% · $${x.quoteVolumeM}M)`)
+      .join(', ');
+    radarEl.textContent = `Radar Global Binance (Estilo Astra): ${gr.totalScanned.toLocaleString('es-CO')} pares escaneados → ${gr.totalRejected.toLocaleString('es-CO')} rechazados (${gr.rejectionRatePct}% rechazo por liquidez <$25M o fallo Sell-Test >0.06%) · Top aprobados: ${topSurv || '--'}`;
+    if (rejPill) rejPill.textContent = `RECHAZO RADAR: ${gr.rejectionRatePct}%`;
+  }
+
+  if (ringTbody && Array.isArray(omega.ringTelemetry) && omega.ringTelemetry.length) {
+    ringTbody.innerHTML = omega.ringTelemetry
+      .map((row) => {
+        const passedRing = row.ringScore >= row.requiredScore;
+        const ringCls = row.ringScore >= 78 ? 'tag-ok' : passedRing ? 'tag-buy' : 'tag-hold';
+        const flowCls = row.cvd3hPct >= 52 ? 'text-ok' : row.cvd3hPct <= 48 ? 'text-danger' : 'muted';
+        const vCls = row.verdict === 'APROBADO_EJECUCION' ? 'tag-ok' : row.verdict.startsWith('VETO_') ? 'tag-danger' : 'tag-hold';
+        const gemBadge = row.isRadarGem ? ' <span class="tag tag-warn">RADAR</span>' : '';
+        return `
+          <tr>
+            <th>${escapeHtml(row.symbol)}${gemBadge}</th>
+            <td><span class="tag ${ringCls}">${row.ringScore} / 99</span> <small class="muted">(mín ${row.requiredScore})</small></td>
+            <td class="${flowCls}">Taker ${row.takerBuyPct}% · CVD ${row.cvd3hPct}%</td>
+            <td>${row.whaleTicketMult}x</td>
+            <td>${row.spreadPct}% ✓</td>
+            <td>CHOP ${row.chop14} · 4h ${escapeHtml(row.htfBias)}</td>
+            <td>${escapeHtml(row.role)}</td>
+            <td><span class="tag ${vCls}">${escapeHtml(row.verdict)}</span></td>
+          </tr>
+        `;
+      })
+      .join('');
+  }
 }
 
 function renderOmega125dAudit(audit) {

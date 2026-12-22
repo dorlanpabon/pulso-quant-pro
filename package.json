@@ -1,7 +1,7 @@
 {
   "name": "pulso-quant-pro",
-  "version": "6.0.0",
-  "description": "Motor Cuantitativo Autónomo 24/7 (Omega v6 All-Weather + Smart Limit Maker 0% + IA Dual) para Binance Colombia",
+  "version": "6.1.0",
+  "description": "Motor Cuantitativo Autónomo 24/7 (Omega v6.1 + Astra Ring Score 6-Módulos + Order-Flow CVD + Radar Global >99% Rechazo) para Binance Colombia",
   "type": "module",
   "main": "src/server.js",
   "scripts": {

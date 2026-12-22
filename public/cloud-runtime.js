@@ -10,9 +10,10 @@ import { LEGENDS_CATALOG } from './vendor/legends.js';
 import { evaluateMultiTimeframeMatrix, generateExecutiveAiThesis, TIMEFRAMES } from './vendor/ai-brain.js';
 import { runTournament } from './vendor/backtest.js';
 import { runRollingForwardSuite, evaluateProductionReadiness } from './vendor/forward-benchmark.js';
-import { evaluateOmegaAutonomousState, simulateOmegaMultiMonth } from './vendor/autonomous-omega.js';
+import { evaluateOmegaAutonomousState, simulateOmegaMultiMonth, TIER1_RADAR_GEMS } from './vendor/autonomous-omega.js';
 
 const TRACKED_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'XRPUSDT', 'DOGEUSDT', 'AVAXUSDT', 'PAXGUSDT'];
+const ALL_AUTONOMOUS_SYMBOLS = [...TRACKED_SYMBOLS, ...TIER1_RADAR_GEMS];
 const STORAGE_KEY = 'pulso_cloud_state_v60_omega';
 const BINANCE = 'https://api.binance.com';
 
@@ -50,6 +51,8 @@ export class BrowserCloudEngine {
     this.mtfMatrix = [];
     this.lastOmegaState = null;
     this.lastOmega125dAudit = null;
+    this.globalRadar = null;
+    this.lastStopBySymbol = {};
     this.lastTournament = null;
     this.lastForwardSuite = null;
     this.lastCloseCooldown = new Map();
@@ -140,24 +143,65 @@ export class BrowserCloudEngine {
 
   async fetchKlines(symbol, interval, limit = 300) {
     const raw = await this.fetchJson(`${BINANCE}/api/v3/klines?symbol=${symbol}&interval=${interval}&limit=${limit}`);
-    return raw.map((r) => ({
-      openTime: Number(r[0]),
-      open: Number(r[1]),
-      high: Number(r[2]),
-      low: Number(r[3]),
-      close: Number(r[4]),
-      volume: Number(r[5]),
-      closeTime: Number(r[6])
-    }));
+    return raw.map((r) => {
+      const volume = Number(r[5]) || 0;
+      const takerBuyVolume = Number(r[9]) || 0;
+      return {
+        openTime: Number(r[0]),
+        open: Number(r[1]),
+        high: Number(r[2]),
+        low: Number(r[3]),
+        close: Number(r[4]),
+        volume,
+        closeTime: Number(r[6]),
+        quoteVolume: Number(r[7]) || 0,
+        tradeCount: Number(r[8]) || 0,
+        takerBuyVolume,
+        takerBuyQuoteVolume: Number(r[10]) || 0,
+        takerBuyRatio: volume > 0 && r[9] != null ? takerBuyVolume / volume : undefined
+      };
+    });
+  }
+
+  async scanGlobalRadar() {
+    try {
+      const all = await this.fetchJson(`${BINANCE}/api/v3/ticker/24hr`);
+      let approved = 0;
+      const topSurvivors = [];
+      for (const t of all || []) {
+        const s = String(t.symbol || '');
+        if (!s.endsWith('USDT') || s.includes('UPUSDT') || s.includes('DOWNUSDT')) continue;
+        const qVol = Number(t.quoteVolume) || 0;
+        const bid = Number(t.bidPrice) || 0;
+        const ask = Number(t.askPrice) || 0;
+        const spreadPct = bid > 0 && ask >= bid ? ((ask - bid) / bid) * 100 : 99;
+        const count = Number(t.count) || 0;
+        if (qVol < 25_000_000 || spreadPct > 0.06 || count < 35_000) continue;
+        approved += 1;
+        topSurvivors.push({ symbol: s, quoteVolumeM: round2(qVol / 1e6), spreadPct: round4(spreadPct), priceChangePct: round2(Number(t.priceChangePercent) || 0) });
+      }
+      const totalScanned = Array.isArray(all) ? all.length : 0;
+      const totalRejected = Math.max(0, totalScanned - approved);
+      this.globalRadar = {
+        totalScanned,
+        totalRejected,
+        approvedCount: approved,
+        rejectionRatePct: totalScanned > 0 ? round2((totalRejected / totalScanned) * 100) : 0,
+        topSurvivors: topSurvivors.slice(0, 8)
+      };
+    } catch {
+      // noop
+    }
   }
 
   async scanAll() {
-    const enc = encodeURIComponent(JSON.stringify([...TRACKED_SYMBOLS, 'USDTCOP']));
+    const enc = encodeURIComponent(JSON.stringify([...ALL_AUTONOMOUS_SYMBOLS, 'USDTCOP']));
     const [booksRaw, t24Raw, erApi, fng] = await Promise.all([
       this.fetchJson(`${BINANCE}/api/v3/ticker/bookTicker?symbols=${enc}`),
       this.fetchJson(`${BINANCE}/api/v3/ticker/24hr?symbols=${enc}`),
       this.fetchJson('https://open.er-api.com/v6/latest/USD').catch(() => null),
-      this.fetchJson('https://api.alternative.me/fng/?limit=1').catch(() => null)
+      this.fetchJson('https://api.alternative.me/fng/?limit=1').catch(() => null),
+      this.scanGlobalRadar()
     ]);
 
     for (const b of booksRaw) {
@@ -204,17 +248,25 @@ export class BrowserCloudEngine {
     };
     this.state.referenceUsdtCopRate = this.colombia.usdtCopRate;
 
-    // Descargar 4 temporalidades (5m, 15m, 30m, 1h) + marea 4h para los 8 pares
-    await Promise.all(
-      TRACKED_SYMBOLS.map(async (sym) => {
+    // Descargar 4 temporalidades (5m, 15m, 30m, 1h) + marea 4h para Core-8 + 1h/4h para Gemas Radar Tier-1
+    await Promise.all([
+      ...TRACKED_SYMBOLS.map(async (sym) => {
         const [arr, h4] = await Promise.all([
           Promise.all(TIMEFRAMES.map((tf) => this.fetchKlines(sym, tf, 300))),
           this.fetchKlines(sym, '4h', 220).catch(() => [])
         ]);
         this.candlesBySymbolTf[sym] = Object.fromEntries(TIMEFRAMES.map((tf, idx) => [tf, arr[idx]]));
         this.candles4hBySymbol[sym] = h4;
+      }),
+      ...TIER1_RADAR_GEMS.map(async (rSym) => {
+        const [h1, h4] = await Promise.all([
+          this.fetchKlines(rSym, '1h', 300).catch(() => []),
+          this.fetchKlines(rSym, '4h', 220).catch(() => [])
+        ]);
+        this.candlesBySymbolTf[rSym] = { ...(this.candlesBySymbolTf[rSym] || {}), '1h': h1 };
+        this.candles4hBySymbol[rSym] = h4;
       })
-    );
+    ]);
 
     this.mtfMatrix = TRACKED_SYMBOLS.map((sym) => this.computeMatrixRow(sym)).filter(Boolean);
     this.recomputeOmegaState();
@@ -284,6 +336,8 @@ export class BrowserCloudEngine {
         const k = d.k;
         const arr = this.candlesBySymbolTf?.[k.s]?.[k.i];
         if (arr && arr.length) {
+          const volume = Number(k.v) || 0;
+          const takerBuyVolume = Number(k.V) || 0;
           const bar = {
             openTime: Number(k.t),
             closeTime: Number(k.T),
@@ -291,7 +345,12 @@ export class BrowserCloudEngine {
             high: Number(k.h),
             low: Number(k.l),
             close: Number(k.c),
-            volume: Number(k.v)
+            volume,
+            quoteVolume: Number(k.q) || 0,
+            tradeCount: Number(k.n) || 0,
+            takerBuyVolume,
+            takerBuyQuoteVolume: Number(k.Q) || 0,
+            takerBuyRatio: volume > 0 && k.V != null ? takerBuyVolume / volume : undefined
           };
           if (bar.openTime === arr[arr.length - 1].openTime) arr[arr.length - 1] = bar;
           else if (bar.openTime > arr[arr.length - 1].openTime) {
@@ -381,13 +440,17 @@ export class BrowserCloudEngine {
 
   recomputeOmegaState() {
     const candles1hBySymbol = {};
-    for (const s of TRACKED_SYMBOLS) {
+    for (const s of ALL_AUTONOMOUS_SYMBOLS) {
       if (this.candlesBySymbolTf?.[s]?.['1h']) candles1hBySymbol[s] = this.candlesBySymbolTf[s]['1h'];
     }
     const p = this.computePortfolio();
     this.lastOmegaState = evaluateOmegaAutonomousState({
       candles1hBySymbol,
       candles4hBySymbol: this.candles4hBySymbol,
+      extraRadarSymbols: TIER1_RADAR_GEMS,
+      bookTickers: this.bookTickers,
+      lastStopBySymbol: this.lastStopBySymbol,
+      globalRadar: this.globalRadar,
       feeRate: this.getFeeRate(),
       slippageRate: 0.00015,
       allowShort: Boolean(this.state.settings.allowShort),
@@ -724,16 +787,23 @@ export class BrowserCloudEngine {
     };
   }
 
-  async fetchPaginated1h(symbol, pages = 3) {
+  async fetchPaginatedKlines(symbol, interval = '1h', pages = 3) {
     let endTime = Date.now();
     const chunks = [];
     for (let p = 0; p < pages; p++) {
-      const raw = await this.fetchJson(`${BINANCE}/api/v3/klines?symbol=${symbol}&interval=1h&limit=1000&endTime=${endTime}`);
+      const raw = await this.fetchJson(`${BINANCE}/api/v3/klines?symbol=${symbol}&interval=${interval}&limit=1000&endTime=${endTime}`);
       if (!Array.isArray(raw) || !raw.length) break;
-      const mapped = raw.map((r) => ({
-        openTime: Number(r[0]), open: Number(r[1]), high: Number(r[2]), low: Number(r[3]),
-        close: Number(r[4]), volume: Number(r[5]), closeTime: Number(r[6])
-      }));
+      const mapped = raw.map((r) => {
+        const volume = Number(r[5]) || 0;
+        const takerBuyVolume = Number(r[9]) || 0;
+        return {
+          openTime: Number(r[0]), open: Number(r[1]), high: Number(r[2]), low: Number(r[3]),
+          close: Number(r[4]), volume, closeTime: Number(r[6]),
+          quoteVolume: Number(r[7]) || 0, tradeCount: Number(r[8]) || 0,
+          takerBuyVolume, takerBuyQuoteVolume: Number(r[10]) || 0,
+          takerBuyRatio: volume > 0 && r[9] != null ? takerBuyVolume / volume : undefined
+        };
+      });
       chunks.unshift(mapped);
       endTime = mapped[0].openTime - 1;
     }
@@ -742,11 +812,11 @@ export class BrowserCloudEngine {
 
   async runOmegaMultiMonthAudit({ pages1h = 3 } = {}) {
     const [arr1h, arr4h] = await Promise.all([
-      Promise.all(TRACKED_SYMBOLS.map((s) => this.fetchPaginated1h(s, pages1h))),
-      Promise.all(TRACKED_SYMBOLS.map((s) => this.fetchKlines(s, '4h', 800)))
+      Promise.all(ALL_AUTONOMOUS_SYMBOLS.map((s) => this.fetchPaginatedKlines(s, '1h', pages1h))),
+      Promise.all(ALL_AUTONOMOUS_SYMBOLS.map((s) => this.fetchPaginatedKlines(s, '4h', 2)))
     ]);
-    const candles1hBySymbol = Object.fromEntries(TRACKED_SYMBOLS.map((s, i) => [s, arr1h[i]]));
-    const candles4hBySymbol = Object.fromEntries(TRACKED_SYMBOLS.map((s, i) => [s, arr4h[i]]));
+    const candles1hBySymbol = Object.fromEntries(ALL_AUTONOMOUS_SYMBOLS.map((s, i) => [s, arr1h[i]]));
+    const candles4hBySymbol = Object.fromEntries(ALL_AUTONOMOUS_SYMBOLS.map((s, i) => [s, arr4h[i]]));
     const capCop = this.state.initialCapitalCop || 150000;
     const rate = this.colombia.usdtCopRate || 3450;
     const allowShort = Boolean(this.state.settings.allowShort);
@@ -755,9 +825,9 @@ export class BrowserCloudEngine {
       auditedAt: new Date().toISOString(),
       capitalCop: capCop,
       usdtCopRate: rate,
-      takerBnb: simulateOmegaMultiMonth({ candles1hBySymbol, candles4hBySymbol, capitalCop: capCop, usdtCopRate: rate, feeRate: 0.00075, slippageRate: 0.0003, allowShort }),
-      smartMakerZero: simulateOmegaMultiMonth({ candles1hBySymbol, candles4hBySymbol, capitalCop: capCop, usdtCopRate: rate, feeRate: 0.0, slippageRate: 0.0001, allowShort }),
-      harshStress: simulateOmegaMultiMonth({ candles1hBySymbol, candles4hBySymbol, capitalCop: capCop, usdtCopRate: rate, feeRate: 0.001, slippageRate: 0.0005, allowShort })
+      takerBnb: simulateOmegaMultiMonth({ candles1hBySymbol, candles4hBySymbol, extraRadarSymbols: TIER1_RADAR_GEMS, capitalCop: capCop, usdtCopRate: rate, feeRate: 0.00075, slippageRate: 0.0003, allowShort }),
+      smartMakerZero: simulateOmegaMultiMonth({ candles1hBySymbol, candles4hBySymbol, extraRadarSymbols: TIER1_RADAR_GEMS, capitalCop: capCop, usdtCopRate: rate, feeRate: 0.0, slippageRate: 0.00005, allowShort }),
+      harshStress: simulateOmegaMultiMonth({ candles1hBySymbol, candles4hBySymbol, extraRadarSymbols: TIER1_RADAR_GEMS, capitalCop: capCop, usdtCopRate: rate, feeRate: 0.001, slippageRate: 0.0005, allowShort })
     };
     return this.lastOmega125dAudit;
   }
@@ -769,7 +839,7 @@ export class BrowserCloudEngine {
       candlesBySymbol[s] = (this.candlesBySymbolTf?.[s]?.[activeTf] || []).slice(-110);
     }
     return {
-      version: '6.0.0-cloud',
+      version: '6.1.0-cloud',
       cloudAutonomous: true,
       realtime: this.getRealtimeStatus(),
       colombia: this.colombia,

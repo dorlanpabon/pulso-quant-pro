@@ -161,6 +161,13 @@ async function handleApiRequest({ req, res, pathname, method, url, engine, produ
     return sendJson(res, 200, { ok: true, data });
   }
 
+  if (method === 'GET' && pathname === '/api/omega/radar') {
+    const radar =
+      engine.lastMarketSnapshot.globalRadar ||
+      (engine.market.scanGlobalBinanceAlphaRadar ? await engine.market.scanGlobalBinanceAlphaRadar() : null);
+    return sendJson(res, 200, { ok: true, data: radar });
+  }
+
   if (method === 'POST' && pathname === '/api/fees/calculate') {
     const body = await readJsonBody(req);
     const rate = Number(body.usdtCopRate) || engine.lastMarketSnapshot.colombia?.usdtCopRate || 3520;

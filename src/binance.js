@@ -7,6 +7,8 @@ import crypto from 'node:crypto';
 import { normalizeOrderQuantity, normalizeOrderPrice } from './fees.js';
 
 export const TRACKED_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'XRPUSDT', 'DOGEUSDT', 'AVAXUSDT', 'PAXGUSDT'];
+export const TIER1_RADAR_GEMS = ['SUIUSDT', 'LINKUSDT', 'ADAUSDT', 'TRXUSDT'];
+export const ALL_AUTONOMOUS_SYMBOLS = [...TRACKED_SYMBOLS, ...TIER1_RADAR_GEMS];
 export const TIMEFRAMES = ['5m', '15m', '30m', '1h'];
 
 export const BINANCE_LIVE_URL = 'https://api.binance.com';
@@ -68,6 +70,28 @@ export function getFuturesBaseUrl(useTestnet = true) {
   return useTestnet ? BINANCE_FAPI_TESTNET_URL : BINANCE_FAPI_LIVE_URL;
 }
 
+function parseBinanceKlineRow(row) {
+  const volume = Number(row[5]) || 0;
+  const quoteVolume = Number(row[7]) || 0;
+  const tradeCount = Number(row[8]) || 0;
+  const takerBuyVolume = Number(row[9]) || 0;
+  const takerBuyQuoteVolume = Number(row[10]) || 0;
+  return {
+    openTime: Number(row[0]),
+    open: Number(row[1]),
+    high: Number(row[2]),
+    low: Number(row[3]),
+    close: Number(row[4]),
+    volume,
+    closeTime: Number(row[6]),
+    quoteVolume,
+    tradeCount,
+    takerBuyVolume,
+    takerBuyQuoteVolume,
+    takerBuyRatio: volume > 0 && row[9] != null ? takerBuyVolume / volume : undefined
+  };
+}
+
 export async function fetchKlines(symbol, interval = '15m', limit = 320) {
   const safeLimit = Math.min(1000, Math.max(50, Number(limit) || 320));
   const ttl = interval === '5m' ? 15000 : interval === '15m' ? 30000 : interval === '30m' ? 45000 : 60000;
@@ -77,15 +101,7 @@ export async function fetchKlines(symbol, interval = '15m', limit = 320) {
 
   const url = `${BINANCE_LIVE_URL}/api/v3/klines?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(interval)}&limit=${safeLimit}`;
   const raw = await fetchJson(url);
-  const candles = raw.map((row) => ({
-    openTime: Number(row[0]),
-    open: Number(row[1]),
-    high: Number(row[2]),
-    low: Number(row[3]),
-    close: Number(row[4]),
-    volume: Number(row[5]),
-    closeTime: Number(row[6])
-  }));
+  const candles = raw.map(parseBinanceKlineRow);
   return setCached(cacheKey, candles);
 }
 
@@ -116,19 +132,110 @@ export async function fetchPaginatedKlines(symbol, interval = '1h', pages = 3) {
     const url = `${BINANCE_LIVE_URL}/api/v3/klines?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(interval)}&limit=1000&endTime=${endTime}`;
     const raw = await fetchJson(url);
     if (!Array.isArray(raw) || raw.length === 0) break;
-    const mapped = raw.map((row) => ({
-      openTime: Number(row[0]),
-      open: Number(row[1]),
-      high: Number(row[2]),
-      low: Number(row[3]),
-      close: Number(row[4]),
-      volume: Number(row[5]),
-      closeTime: Number(row[6])
-    }));
+    const mapped = raw.map(parseBinanceKlineRow);
     chunks.unshift(mapped);
     endTime = mapped[0].openTime - 1;
   }
   return setCached(cacheKey, chunks.flat());
+}
+
+const EXCLUDED_RADAR_BASES = new Set([
+  'USDC', 'FDUSD', 'TUSD', 'USDP', 'DAI', 'BUSD', 'AEUR', 'EUR', 'EURI', 'GBP', 'AUD',
+  'BRL', 'TRY', 'ZAR', 'UAH', 'BIDR', 'IDRT', 'NGN', 'PLN', 'RON', 'ARS', 'COP', 'MXN',
+  'JPY', 'USD1', 'USDE', 'USDT', 'WBTC', 'WBETH', 'BNSOL', 'SOXLB', 'NVDAB', 'ANTB',
+  'TSLAB', 'AAPLB', 'GOOGLB', 'AMZNB', 'METAB', 'MSFTB', 'COINB', 'MSTRB'
+]);
+
+/**
+ * Escáner Global Binance estilo Astra-Omega ("99%+ Rejection Filter & Live Sell-Test"):
+ * Audita los ~3.770+ pares de Binance en 1 sola llamada pública y rechaza >99% por iliquidez,
+ * spread ancho (fallo de Sell-Test > 0.06%), tokens apalancados o baja dispersión orgánica (<35k trades/24h).
+ */
+export async function scanGlobalBinanceAlphaRadar() {
+  const cached = getCached('global_alpha_radar', 60_000);
+  if (cached) return cached;
+
+  const all = await fetchJson(`${BINANCE_LIVE_URL}/api/v3/ticker/24hr`);
+  const totalScanned = Array.isArray(all) ? all.length : 0;
+  const rejectionBreakdown = {
+    nonUsdtOrExcluded: 0,
+    lowLiquidity24h: 0,
+    failedSellTestSpread: 0,
+    lowOrganicDispersion: 0
+  };
+  const survivors = [];
+
+  for (const t of all || []) {
+    const sym = String(t.symbol || '');
+    if (!sym.endsWith('USDT')) {
+      rejectionBreakdown.nonUsdtOrExcluded += 1;
+      continue;
+    }
+    const base = sym.slice(0, -4);
+    if (
+      EXCLUDED_RADAR_BASES.has(base) ||
+      base.endsWith('UP') ||
+      base.endsWith('DOWN') ||
+      base.endsWith('BULL') ||
+      base.endsWith('BEAR') ||
+      (base.length >= 5 && base.endsWith('B') && ['NVDA', 'TSLA', 'SOXL', 'AAPL', 'MSFT', 'META', 'AMZN', 'GOOGL', 'COIN', 'MSTR'].includes(base.slice(0, -1)))
+    ) {
+      rejectionBreakdown.nonUsdtOrExcluded += 1;
+      continue;
+    }
+
+    const qVol = Number(t.quoteVolume) || 0;
+    if (qVol < 25_000_000) {
+      rejectionBreakdown.lowLiquidity24h += 1;
+      continue;
+    }
+
+    const bid = Number(t.bidPrice) || 0;
+    const ask = Number(t.askPrice) || 0;
+    const spreadPct = bid > 0 && ask >= bid ? ((ask - bid) / bid) * 100 : 99;
+    if (spreadPct > 0.06) {
+      rejectionBreakdown.failedSellTestSpread += 1;
+      continue;
+    }
+
+    const tradeCount = Number(t.count) || 0;
+    if (tradeCount < 35_000) {
+      rejectionBreakdown.lowOrganicDispersion += 1;
+      continue;
+    }
+
+    const last = Number(t.lastPrice) || 0;
+    const vwap = Number(t.weightedAvgPrice) || last;
+    const priceChangePct = Number(t.priceChangePercent) || 0;
+    survivors.push({
+      symbol: sym,
+      quoteVolumeM: Math.round((qVol / 1e6) * 10) / 10,
+      spreadPct: Math.round(spreadPct * 10000) / 10000,
+      tradeCount,
+      avgTicketUsdt: Math.round((qVol / tradeCount) * 10) / 10,
+      vwapDeltaPct: vwap > 0 ? Math.round(((last - vwap) / vwap) * 10000) / 100 : 0,
+      priceChangePct: Math.round(priceChangePct * 100) / 100
+    });
+  }
+
+  survivors.sort(
+    (a, b) =>
+      Math.abs(b.priceChangePct) * Math.log10(Math.max(10, b.quoteVolumeM)) -
+      Math.abs(a.priceChangePct) * Math.log10(Math.max(10, a.quoteVolumeM))
+  );
+
+  const totalRejected = Math.max(0, totalScanned - survivors.length);
+  const rejectionRatePct = totalScanned > 0 ? Math.round((totalRejected / totalScanned) * 10000) / 100 : 0;
+
+  return setCached('global_alpha_radar', {
+    scannedAt: new Date().toISOString(),
+    totalScanned,
+    totalRejected,
+    approvedCount: survivors.length,
+    rejectionRatePct,
+    rejectionBreakdown,
+    topSurvivors: survivors.slice(0, 12)
+  });
 }
 
 export async function fetchBookTickers(symbols = TRACKED_SYMBOLS) {

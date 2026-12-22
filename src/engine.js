@@ -10,6 +10,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
   TRACKED_SYMBOLS,
+  TIER1_RADAR_GEMS,
+  ALL_AUTONOMOUS_SYMBOLS,
   TIMEFRAMES,
   fetchKlines,
   fetchPaginatedKlines,
@@ -19,6 +21,7 @@ import {
   fetchFuturesContext,
   fetchOpenInterestContext,
   fetchColombiaMarketContext,
+  scanGlobalBinanceAlphaRadar,
   scanTriangularArbitrage,
   verifyBinanceCredentials,
   submitSpotOrder,
@@ -53,6 +56,7 @@ export class PulsoQuantEngine {
       fetchFuturesContext,
       fetchOpenInterestContext,
       fetchColombiaMarketContext,
+      scanGlobalBinanceAlphaRadar,
       scanTriangularArbitrage,
       verifyBinanceCredentials,
       submitSpotOrder,
@@ -90,6 +94,7 @@ export class PulsoQuantEngine {
       tickers24h: {},
       futuresContext: {},
       openInterestContext: {},
+      globalRadar: null,
       lastScanAt: null,
       scanCount: 0
     };
@@ -106,6 +111,7 @@ export class PulsoQuantEngine {
     this.tickThrottleMap = new Map();
     this.matrixRecalcMap = new Map();
     this.lastCloseCooldownMap = new Map();
+    this.lastStopBySymbol = {};
     this.lastAutoAllocAt = 0;
     this.dirtyTick = false;
     this.broadcastTimer = null;
@@ -162,7 +168,7 @@ export class PulsoQuantEngine {
   buildCompactTickPayload() {
     const portfolio = this.computePortfolioSummary();
     const prices = {};
-    for (const sym of TRACKED_SYMBOLS) {
+    for (const sym of ALL_AUTONOMOUS_SYMBOLS) {
       const b = this.lastMarketSnapshot.bookTickers[sym];
       if (b) {
         prices[sym] = {
@@ -576,7 +582,7 @@ export class PulsoQuantEngine {
 
   recomputeOmegaAutonomousState() {
     const candles1hBySymbol = {};
-    for (const sym of TRACKED_SYMBOLS) {
+    for (const sym of ALL_AUTONOMOUS_SYMBOLS) {
       const arr = this.lastMarketSnapshot.candlesBySymbolTf?.[sym]?.['1h'];
       if (arr && arr.length) candles1hBySymbol[sym] = arr;
     }
@@ -586,8 +592,12 @@ export class PulsoQuantEngine {
     this.lastOmegaState = evaluateOmegaAutonomousState({
       candles1hBySymbol,
       candles4hBySymbol: this.lastMarketSnapshot.candles4hBySymbol,
+      extraRadarSymbols: TIER1_RADAR_GEMS,
+      bookTickers: this.lastMarketSnapshot.bookTickers,
       futuresContext: this.lastMarketSnapshot.futuresContext,
       openInterestContext: this.lastMarketSnapshot.openInterestContext,
+      lastStopBySymbol: this.lastStopBySymbol,
+      globalRadar: this.lastMarketSnapshot.globalRadar,
       feeRate: this.getFeeRate(),
       slippageRate: this.state.settings.useSmartMaker !== false ? 0.00015 : 0.0003,
       allowShort: Boolean(this.state.settings.allowShort),
@@ -621,9 +631,9 @@ export class PulsoQuantEngine {
         const cooldownInfo = this.lastCloseCooldownMap.get(cand.symbol);
         const lastCloseTs = typeof cooldownInfo === 'object' ? cooldownInfo.ts : Number(cooldownInfo || 0);
         const wasStopLoss = typeof cooldownInfo === 'object' ? cooldownInfo.wasStopLoss : true;
-        // Enfriamiento institucional de 4 horas tras un Stop-Loss (1 hora tras ganancia)
+        // Enfriamiento institucional de 4h tras Stop-Loss, salvo Re-Entrada Post-Barrido ("Shakeout Reclaim") confirmada por Order-Flow
         const requiredCooldownMs = wasStopLoss ? 4 * 3600_000 : 3600_000;
-        if (now - lastCloseTs < requiredCooldownMs) continue;
+        if (!cand.isShakeoutReclaim && now - lastCloseTs < requiredCooldownMs) continue;
 
         const remainingSlots = Math.max(1, maxPos - this.state.positions.length);
         const maxSlotUsdt = (this.state.cashUsdt / remainingSlots) * 0.94;
@@ -709,23 +719,31 @@ export class PulsoQuantEngine {
   // ==========================================================================
 
   async scanMarketAndManage() {
-    const [colombia, bookTickers, tickers24h, futuresContext, openInterestContext] = await Promise.all([
-      this.market.fetchColombiaMarketContext(),
-      this.market.fetchBookTickers(TRACKED_SYMBOLS),
-      this.market.fetch24hTickers(TRACKED_SYMBOLS),
-      this.market.fetchFuturesContext ? this.market.fetchFuturesContext(TRACKED_SYMBOLS) : Promise.resolve({}),
-      this.market.fetchOpenInterestContext ? this.market.fetchOpenInterestContext(TRACKED_SYMBOLS) : Promise.resolve({})
-    ]);
+    const [colombia, bookTickers, extraBookTickers, tickers24h, futuresContext, openInterestContext, globalRadar] =
+      await Promise.all([
+        this.market.fetchColombiaMarketContext(),
+        this.market.fetchBookTickers(TRACKED_SYMBOLS),
+        this.market.fetchBookTickers(TIER1_RADAR_GEMS).catch(() => ({})),
+        this.market.fetch24hTickers(TRACKED_SYMBOLS),
+        this.market.fetchFuturesContext ? this.market.fetchFuturesContext(TRACKED_SYMBOLS) : Promise.resolve({}),
+        this.market.fetchOpenInterestContext ? this.market.fetchOpenInterestContext(TRACKED_SYMBOLS) : Promise.resolve({}),
+        this.market.scanGlobalBinanceAlphaRadar ? this.market.scanGlobalBinanceAlphaRadar().catch(() => null) : Promise.resolve(null)
+      ]);
 
     this.state.referenceUsdtCopRate = colombia.usdtCopRate;
     this.lastMarketSnapshot.colombia = colombia;
-    this.lastMarketSnapshot.bookTickers = { ...this.lastMarketSnapshot.bookTickers, ...bookTickers };
+    this.lastMarketSnapshot.bookTickers = {
+      ...this.lastMarketSnapshot.bookTickers,
+      ...(extraBookTickers || {}),
+      ...bookTickers
+    };
     this.lastMarketSnapshot.tickers24h = tickers24h;
     this.lastMarketSnapshot.futuresContext = futuresContext || {};
     this.lastMarketSnapshot.openInterestContext = openInterestContext || {};
+    if (globalRadar) this.lastMarketSnapshot.globalRadar = globalRadar;
 
-    // Descargar las 4 temporalidades (5m, 15m, 30m, 1h) + marea macro 4h para los 8 símbolos en lotes paralelos
-    const [mtfResults, htf4hResults] = await Promise.all([
+    // Descargar las 4 temporalidades (5m, 15m, 30m, 1h) para el Core-8 + 1h/4h para las 4 Gemas Tier-1 del Radar Global
+    const [mtfResults, htf4hResults, radar1hResults, radar4hResults] = await Promise.all([
       Promise.all(
         TRACKED_SYMBOLS.map((sym) =>
           this.market.fetchMultiTimeframeKlines
@@ -735,7 +753,9 @@ export class PulsoQuantEngine {
               )
         )
       ),
-      Promise.all(TRACKED_SYMBOLS.map((sym) => this.market.fetchKlines(sym, '4h', 220).catch(() => [])))
+      Promise.all(TRACKED_SYMBOLS.map((sym) => this.market.fetchKlines(sym, '4h', 220).catch(() => []))),
+      Promise.all(TIER1_RADAR_GEMS.map((sym) => this.market.fetchKlines(sym, '1h', 320).catch(() => []))),
+      Promise.all(TIER1_RADAR_GEMS.map((sym) => this.market.fetchKlines(sym, '4h', 220).catch(() => [])))
     ]);
 
     this.lastMarketSnapshot.mtfMatrix = [];
@@ -744,6 +764,18 @@ export class PulsoQuantEngine {
       this.lastMarketSnapshot.candlesBySymbolTf[sym] = mtfResults[i];
       this.lastMarketSnapshot.candles4hBySymbol[sym] = htf4hResults[i];
       this.recomputeSymbolMatrix(sym);
+    }
+    for (let j = 0; j < TIER1_RADAR_GEMS.length; j++) {
+      const rSym = TIER1_RADAR_GEMS[j];
+      if (radar1hResults[j]?.length) {
+        this.lastMarketSnapshot.candlesBySymbolTf[rSym] = {
+          ...(this.lastMarketSnapshot.candlesBySymbolTf[rSym] || {}),
+          '1h': radar1hResults[j]
+        };
+      }
+      if (radar4hResults[j]?.length) {
+        this.lastMarketSnapshot.candles4hBySymbol[rSym] = radar4hResults[j];
+      }
     }
     this.recomputeOmegaAutonomousState();
     if (this.isAutoExecutionEnabled()) {
@@ -756,7 +788,8 @@ export class PulsoQuantEngine {
     await this.persistState();
     this.broadcastStreamEvent('matrix', {
       ts: this.lastMarketSnapshot.lastScanAt,
-      mtfMatrix: this.lastMarketSnapshot.mtfMatrix
+      mtfMatrix: this.lastMarketSnapshot.mtfMatrix,
+      omegaStatus: this.lastOmegaState
     });
     return this.getDashboardPayload();
   }
@@ -1156,6 +1189,11 @@ export class PulsoQuantEngine {
 
     this.state.closedTrades.push(closedTrade);
     this.lastCloseCooldownMap.set(pos.symbol, { ts: Date.now(), wasStopLoss: exitType === 'STOP_LOSS' });
+    if (exitType === 'STOP_LOSS' && !pos.tp1Hit) {
+      this.lastStopBySymbol[pos.symbol] = { ts: Date.now(), side, stopPrice: execPrice };
+    } else {
+      delete this.lastStopBySymbol[pos.symbol];
+    }
     this.logEvent(
       totalCyclePnlUsdt >= 0 ? 'PROFIT' : 'LOSS',
       `[${pos.mode}] Cierre ${side} ${pos.symbol} (${exitType}) a $${execPrice} | Neto: ${totalCyclePnlCop >= 0 ? '+' : ''}$${Math.round(totalCyclePnlCop).toLocaleString('es-CO')} COP (${round2(pnlPct)}%).`
@@ -1559,25 +1597,26 @@ export class PulsoQuantEngine {
     const colombia = await this.market.fetchColombiaMarketContext();
     const rate = colombia.usdtCopRate || this.state.referenceUsdtCopRate || 3450;
     const fetch1h = this.market.fetchPaginatedKlines
-      ? (sym) => this.market.fetchPaginatedKlines(sym, '1h', pages1h)
-      : (sym) => this.market.fetchKlines(sym, '1h', 1000);
+      ? (sym) => this.market.fetchPaginatedKlines(sym, '1h', pages1h).catch(() => [])
+      : (sym) => this.market.fetchKlines(sym, '1h', 1000).catch(() => []);
     const fetch4h = this.market.fetchPaginatedKlines
-      ? (sym) => this.market.fetchPaginatedKlines(sym, '4h', 2)
-      : (sym) => this.market.fetchKlines(sym, '4h', 500);
+      ? (sym) => this.market.fetchPaginatedKlines(sym, '4h', 2).catch(() => [])
+      : (sym) => this.market.fetchKlines(sym, '4h', 500).catch(() => []);
 
     const [arr1h, arr4h] = await Promise.all([
-      Promise.all(TRACKED_SYMBOLS.map(fetch1h)),
-      Promise.all(TRACKED_SYMBOLS.map(fetch4h))
+      Promise.all(ALL_AUTONOMOUS_SYMBOLS.map(fetch1h)),
+      Promise.all(ALL_AUTONOMOUS_SYMBOLS.map(fetch4h))
     ]);
 
-    const candles1hBySymbol = Object.fromEntries(TRACKED_SYMBOLS.map((s, i) => [s, arr1h[i]]));
-    const candles4hBySymbol = Object.fromEntries(TRACKED_SYMBOLS.map((s, i) => [s, arr4h[i]]));
+    const candles1hBySymbol = Object.fromEntries(ALL_AUTONOMOUS_SYMBOLS.map((s, i) => [s, arr1h[i]]));
+    const candles4hBySymbol = Object.fromEntries(ALL_AUTONOMOUS_SYMBOLS.map((s, i) => [s, arr4h[i]]));
     const allowShort = Boolean(this.state.settings.allowShort);
     const capCop = this.state.initialCapitalCop || 150000;
 
     const takerBnb = simulateOmegaMultiMonth({
       candles1hBySymbol,
       candles4hBySymbol,
+      extraRadarSymbols: TIER1_RADAR_GEMS,
       capitalCop: capCop,
       usdtCopRate: rate,
       feeRate: 0.00075,
@@ -1588,16 +1627,18 @@ export class PulsoQuantEngine {
     const smartMakerZero = simulateOmegaMultiMonth({
       candles1hBySymbol,
       candles4hBySymbol,
+      extraRadarSymbols: TIER1_RADAR_GEMS,
       capitalCop: capCop,
       usdtCopRate: rate,
       feeRate: 0.0,
-      slippageRate: 0.0001,
+      slippageRate: 0.00005,
       allowShort
     });
 
     const harshStress = simulateOmegaMultiMonth({
       candles1hBySymbol,
       candles4hBySymbol,
+      extraRadarSymbols: TIER1_RADAR_GEMS,
       capitalCop: capCop,
       usdtCopRate: rate,
       feeRate: 0.001,
@@ -1625,7 +1666,7 @@ export class PulsoQuantEngine {
     }
 
     return {
-      version: '6.0.0',
+      version: '6.1.0',
       generatedAt: new Date().toISOString(),
       realtime: this.realtimeStatusProvider(),
       colombia: this.lastMarketSnapshot.colombia,

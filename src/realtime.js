@@ -4,10 +4,10 @@
  * para los 8 activos + USDTCOP, con reconexión automática exponencial y watchdog.
  */
 
-import { TRACKED_SYMBOLS, TIMEFRAMES } from './binance.js';
+import { ALL_AUTONOMOUS_SYMBOLS, TIMEFRAMES } from './binance.js';
 
 export class BinanceRealtimeHub {
-  constructor({ symbols = TRACKED_SYMBOLS, timeframes = TIMEFRAMES, onBookTick, onKline } = {}) {
+  constructor({ symbols = ALL_AUTONOMOUS_SYMBOLS, timeframes = TIMEFRAMES, onBookTick, onKline } = {}) {
     this.symbols = symbols;
     this.timeframes = timeframes;
     this.onBookTick = onBookTick || (() => {});
@@ -105,6 +105,8 @@ export class BinanceRealtimeHub {
         });
       } else if (stream.includes('@kline_') && data.k) {
         const k = data.k;
+        const volume = Number(k.v) || 0;
+        const takerBuyVolume = Number(k.V) || 0;
         this.onKline(
           k.s,
           k.i,
@@ -115,7 +117,12 @@ export class BinanceRealtimeHub {
             high: Number(k.h),
             low: Number(k.l),
             close: Number(k.c),
-            volume: Number(k.v)
+            volume,
+            quoteVolume: Number(k.q) || 0,
+            tradeCount: Number(k.n) || 0,
+            takerBuyVolume,
+            takerBuyQuoteVolume: Number(k.Q) || 0,
+            takerBuyRatio: volume > 0 && k.V != null ? takerBuyVolume / volume : undefined
           },
           Boolean(k.x)
         );
