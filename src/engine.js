@@ -12,10 +12,12 @@ import {
   TRACKED_SYMBOLS,
   TIMEFRAMES,
   fetchKlines,
+  fetchPaginatedKlines,
   fetchMultiTimeframeKlines,
   fetchBookTickers,
   fetch24hTickers,
   fetchFuturesContext,
+  fetchOpenInterestContext,
   fetchColombiaMarketContext,
   scanTriangularArbitrage,
   verifyBinanceCredentials,
@@ -31,6 +33,7 @@ import { LEGENDS_CATALOG } from './legends.js';
 import { evaluateMultiTimeframeMatrix, generateExecutiveAiThesis } from './ai-brain.js';
 import { runTournament } from './backtest.js';
 import { runRollingForwardSuite, evaluateProductionReadiness, auditTradeLedger } from './forward-benchmark.js';
+import { evaluateOmegaAutonomousState, simulateOmegaMultiMonth } from './autonomous-omega.js';
 import { BINANCE_MIN_NOTIONAL_USDT, getEffectiveFeeRate } from './fees.js';
 
 const DEFAULT_DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -43,10 +46,12 @@ export class PulsoQuantEngine {
     this.secretsPath = path.join(dataDir, 'secrets.json');
     this.market = marketClient || {
       fetchKlines,
+      fetchPaginatedKlines,
       fetchMultiTimeframeKlines,
       fetchBookTickers,
       fetch24hTickers,
       fetchFuturesContext,
+      fetchOpenInterestContext,
       fetchColombiaMarketContext,
       scanTriangularArbitrage,
       verifyBinanceCredentials,
@@ -80,13 +85,17 @@ export class PulsoQuantEngine {
       },
       mtfMatrix: [],
       candlesBySymbolTf: {},
+      candles4hBySymbol: {},
       bookTickers: {},
       tickers24h: {},
       futuresContext: {},
+      openInterestContext: {},
       lastScanAt: null,
       scanCount: 0
     };
 
+    this.lastOmegaState = null;
+    this.lastOmega125dAudit = null;
     this.lastTournament = null;
     this.lastForwardSuite = null;
     this.lastPreflight = null;
@@ -337,10 +346,14 @@ export class PulsoQuantEngine {
     this.matrixRecalcMap.set(symbol, now);
 
     this.recomputeSymbolMatrix(symbol);
+    if (isClosed && interval === '1h') {
+      this.recomputeOmegaAutonomousState();
+    }
     this.broadcastStreamEvent('matrix', {
       ts: new Date().toISOString(),
       symbol,
-      mtfMatrix: this.lastMarketSnapshot.mtfMatrix
+      mtfMatrix: this.lastMarketSnapshot.mtfMatrix,
+      omegaStatus: this.lastOmegaState
     });
 
     if (this.isAutoExecutionEnabled() && (isClosed || now - this.lastAutoAllocAt >= 15000)) {
@@ -561,6 +574,31 @@ export class PulsoQuantEngine {
     return enriched;
   }
 
+  recomputeOmegaAutonomousState() {
+    const candles1hBySymbol = {};
+    for (const sym of TRACKED_SYMBOLS) {
+      const arr = this.lastMarketSnapshot.candlesBySymbolTf?.[sym]?.['1h'];
+      if (arr && arr.length) candles1hBySymbol[sym] = arr;
+    }
+    const portfolio = this.computePortfolioSummary();
+    const rate = this.lastMarketSnapshot.colombia?.usdtCopRate || this.state.referenceUsdtCopRate || 3450;
+
+    this.lastOmegaState = evaluateOmegaAutonomousState({
+      candles1hBySymbol,
+      candles4hBySymbol: this.lastMarketSnapshot.candles4hBySymbol,
+      futuresContext: this.lastMarketSnapshot.futuresContext,
+      openInterestContext: this.lastMarketSnapshot.openInterestContext,
+      feeRate: this.getFeeRate(),
+      slippageRate: this.state.settings.useSmartMaker !== false ? 0.00015 : 0.0003,
+      allowShort: Boolean(this.state.settings.allowShort),
+      equityUsdt: portfolio.totalEquityUsdt || this.state.initialCapitalUsdt || 43.7,
+      usdtCopRate: rate,
+      maxOpenPositions: this.state.settings.riskGuards?.maxOpenPositions || 2,
+      useClosedBarDiscipline: true
+    });
+    return this.lastOmegaState;
+  }
+
   async autoAllocateBestSignals() {
     if (!this.isAutoExecutionEnabled()) return;
     const summary = this.computePortfolioSummary();
@@ -569,6 +607,46 @@ export class PulsoQuantEngine {
     if (this.state.positions.length >= maxPos) return;
 
     const now = Date.now();
+
+    // PILOTO AUTOMÁTICO OMEGA v6 (100% MANOS LIBRES: Fuerza Relativa Transversal + Choppiness Gate + Clímax 2.25σ + Tamaño por Volatilidad)
+    if (this.state.settings.autopilotOmega !== false) {
+      const omega = this.recomputeOmegaAutonomousState();
+      if (!omega?.ready || !omega.candidates?.length) return;
+
+      for (const cand of omega.candidates) {
+        if (this.state.positions.length >= maxPos) break;
+        if (this.state.positions.find((p) => p.symbol === cand.symbol)) continue;
+        if (cand.side === 'SHORT' && !this.state.settings.allowShort) continue;
+
+        const cooldownInfo = this.lastCloseCooldownMap.get(cand.symbol);
+        const lastCloseTs = typeof cooldownInfo === 'object' ? cooldownInfo.ts : Number(cooldownInfo || 0);
+        const wasStopLoss = typeof cooldownInfo === 'object' ? cooldownInfo.wasStopLoss : true;
+        // Enfriamiento institucional de 4 horas tras un Stop-Loss (1 hora tras ganancia)
+        const requiredCooldownMs = wasStopLoss ? 4 * 3600_000 : 3600_000;
+        if (now - lastCloseTs < requiredCooldownMs) continue;
+
+        const remainingSlots = Math.max(1, maxPos - this.state.positions.length);
+        const maxSlotUsdt = (this.state.cashUsdt / remainingSlots) * 0.94;
+        const allocUsdt = Math.min(this.state.cashUsdt, maxSlotUsdt, cand.suggestedUsdt);
+        if (allocUsdt < BINANCE_MIN_NOTIONAL_USDT * 1.1) continue;
+
+        await this.openPosition({
+          symbol: cand.symbol,
+          side: cand.side,
+          amountUsdt: allocUsdt,
+          strategyId: 'omega_autonomous_v6',
+          tp1: cand.tp1,
+          tp2: cand.tp2,
+          stopLoss: cand.stopLoss,
+          trancheSizeUsdt: allocUsdt,
+          trailAtrMult: cand.trailAtrMult,
+          tp1Fraction: cand.tp1Fraction,
+          reason: cand.reason,
+          bookTickersOverride: this.lastMarketSnapshot.bookTickers
+        }).catch(() => {});
+      }
+      return;
+    }
     const tfMinutes =
       this.state.settings.interval === '5m'
         ? 5
@@ -631,11 +709,12 @@ export class PulsoQuantEngine {
   // ==========================================================================
 
   async scanMarketAndManage() {
-    const [colombia, bookTickers, tickers24h, futuresContext] = await Promise.all([
+    const [colombia, bookTickers, tickers24h, futuresContext, openInterestContext] = await Promise.all([
       this.market.fetchColombiaMarketContext(),
       this.market.fetchBookTickers(TRACKED_SYMBOLS),
       this.market.fetch24hTickers(TRACKED_SYMBOLS),
-      this.market.fetchFuturesContext ? this.market.fetchFuturesContext(TRACKED_SYMBOLS) : Promise.resolve({})
+      this.market.fetchFuturesContext ? this.market.fetchFuturesContext(TRACKED_SYMBOLS) : Promise.resolve({}),
+      this.market.fetchOpenInterestContext ? this.market.fetchOpenInterestContext(TRACKED_SYMBOLS) : Promise.resolve({})
     ]);
 
     this.state.referenceUsdtCopRate = colombia.usdtCopRate;
@@ -643,24 +722,30 @@ export class PulsoQuantEngine {
     this.lastMarketSnapshot.bookTickers = { ...this.lastMarketSnapshot.bookTickers, ...bookTickers };
     this.lastMarketSnapshot.tickers24h = tickers24h;
     this.lastMarketSnapshot.futuresContext = futuresContext || {};
+    this.lastMarketSnapshot.openInterestContext = openInterestContext || {};
 
-    // Descargar las 4 temporalidades (5m, 15m, 30m, 1h) para los 8 símbolos en lotes paralelos
-    const mtfResults = await Promise.all(
-      TRACKED_SYMBOLS.map((sym) =>
-        this.market.fetchMultiTimeframeKlines
-          ? this.market.fetchMultiTimeframeKlines(sym, TIMEFRAMES, 320)
-          : Promise.all(TIMEFRAMES.map((tf) => this.market.fetchKlines(sym, tf, 320))).then((arr) =>
-              Object.fromEntries(TIMEFRAMES.map((tf, i) => [tf, arr[i]]))
-            )
-      )
-    );
+    // Descargar las 4 temporalidades (5m, 15m, 30m, 1h) + marea macro 4h para los 8 símbolos en lotes paralelos
+    const [mtfResults, htf4hResults] = await Promise.all([
+      Promise.all(
+        TRACKED_SYMBOLS.map((sym) =>
+          this.market.fetchMultiTimeframeKlines
+            ? this.market.fetchMultiTimeframeKlines(sym, TIMEFRAMES, 320)
+            : Promise.all(TIMEFRAMES.map((tf) => this.market.fetchKlines(sym, tf, 320))).then((arr) =>
+                Object.fromEntries(TIMEFRAMES.map((tf, i) => [tf, arr[i]]))
+              )
+        )
+      ),
+      Promise.all(TRACKED_SYMBOLS.map((sym) => this.market.fetchKlines(sym, '4h', 220).catch(() => [])))
+    ]);
 
     this.lastMarketSnapshot.mtfMatrix = [];
     for (let i = 0; i < TRACKED_SYMBOLS.length; i++) {
       const sym = TRACKED_SYMBOLS[i];
       this.lastMarketSnapshot.candlesBySymbolTf[sym] = mtfResults[i];
+      this.lastMarketSnapshot.candles4hBySymbol[sym] = htf4hResults[i];
       this.recomputeSymbolMatrix(sym);
     }
+    this.recomputeOmegaAutonomousState();
     if (this.isAutoExecutionEnabled()) {
       await this.autoAllocateBestSignals();
     }
@@ -833,6 +918,8 @@ export class PulsoQuantEngine {
     stopLoss = null,
     takeProfit = null,
     trancheSizeUsdt = null,
+    trailAtrMult = null,
+    tp1Fraction = null,
     reason = 'Orden ejecutada desde terminal',
     bookTickersOverride = null
   }) {
@@ -896,7 +983,9 @@ export class PulsoQuantEngine {
         symbol: cleanSymbol,
         side: 'BUY',
         rawQty: quantity,
-        referencePrice: execPrice
+        referencePrice: execPrice,
+        useSmartMaker: this.state.settings.useSmartMaker !== false,
+        preferredQuote: this.state.settings.preferredQuote || 'USDT'
       });
       exchangeOrderId = res.orderId;
       quantity = res.netSellableQty || res.executedQty || quantity;
@@ -959,6 +1048,8 @@ export class PulsoQuantEngine {
       tranches: 1,
       entryFeeUsdt: round4(feeUsdt),
       partialRealizedUsdt: 0,
+      trailAtrMult: trailAtrMult || 2.4,
+      tp1Fraction: tp1Fraction || 0.45,
       tp1: tp1 ? round6(tp1) : defaultTp1,
       tp2: tp2 ? round6(tp2) : takeProfit ? round6(takeProfit) : defaultTp2,
       tp1Hit: false,
@@ -1064,7 +1155,7 @@ export class PulsoQuantEngine {
     };
 
     this.state.closedTrades.push(closedTrade);
-    this.lastCloseCooldownMap.set(pos.symbol, Date.now());
+    this.lastCloseCooldownMap.set(pos.symbol, { ts: Date.now(), wasStopLoss: exitType === 'STOP_LOSS' });
     this.logEvent(
       totalCyclePnlUsdt >= 0 ? 'PROFIT' : 'LOSS',
       `[${pos.mode}] Cierre ${side} ${pos.symbol} (${exitType}) a $${execPrice} | Neto: ${totalCyclePnlCop >= 0 ? '+' : ''}$${Math.round(totalCyclePnlCop).toLocaleString('es-CO')} COP (${round2(pnlPct)}%).`
@@ -1158,6 +1249,8 @@ export class PulsoQuantEngine {
     if (TIMEFRAMES.includes(patch.interval)) s.interval = patch.interval;
     if (['standard', 'bnb_discount', 'zero_maker'].includes(patch.feeTier)) s.feeTier = patch.feeTier;
     if (typeof patch.autoPaperExecute === 'boolean') s.autoPaperExecute = patch.autoPaperExecute;
+    if (typeof patch.autopilotOmega === 'boolean') s.autopilotOmega = patch.autopilotOmega;
+    if (typeof patch.useSmartMaker === 'boolean') s.useSmartMaker = patch.useSmartMaker;
     if (typeof patch.allowShort === 'boolean') s.allowShort = patch.allowShort;
     if (typeof patch.enablePartialTp1 === 'boolean') s.enablePartialTp1 = patch.enablePartialTp1;
     if (typeof patch.enableExchangeHardStop === 'boolean') s.enableExchangeHardStop = patch.enableExchangeHardStop;
@@ -1290,12 +1383,15 @@ export class PulsoQuantEngine {
     const rate = this.lastMarketSnapshot.colombia?.usdtCopRate || this.state.referenceUsdtCopRate || 3450;
     const safePilotCop = Math.max(40000, Math.round(Number(pilotCapitalCop) || 150000));
     const pilotCapUsdt = safePilotCop / rate;
-    const realUsdtFree = Number(cred.usdtFree ?? 0);
+    const realUsdtFree =
+      marketType === 'SPOT'
+        ? Math.max(Number(cred.usdtFree ?? 0), Number(cred.usdcFree ?? 0), Number(cred.fdusdFree ?? 0))
+        : Number(cred.usdtFree ?? 0);
     const minRequiredUsdt = marketType === 'FUTURES' ? 20 : 11;
 
     if (realUsdtFree < minRequiredUsdt) {
       throw new Error(
-        `Saldo USDT libre insuficiente en ${cred.environment} ($${round2(realUsdtFree)} USDT). Deposita o convierte al menos $${minRequiredUsdt} USDT para superar el mínimo por orden de Binance.`
+        `Saldo libre insuficiente en ${cred.environment} ($${round2(realUsdtFree)} USDT/USDC/FDUSD). Deposita o convierte al menos $${minRequiredUsdt} para superar el mínimo de Binance.`
       );
     }
 
@@ -1313,7 +1409,15 @@ export class PulsoQuantEngine {
     this.state.settings.pilotCapitalCapCop = safePilotCop;
     this.state.settings.maxOrderCop = Math.max(25000, Math.min(safePilotCop, Math.round(Number(maxOrderCop) || safePilotCop * 0.5)));
     this.state.settings.enableExchangeHardStop = true;
-    this.state.settings.feeTier = cred.hasBnbFeeDiscount ? 'bnb_discount' : 'standard';
+    this.state.settings.autopilotOmega = true;
+    this.state.settings.useSmartMaker = true;
+    this.state.settings.preferredQuote = cred.preferredZeroFeeQuote || 'USDT';
+    this.state.settings.feeTier =
+      this.state.settings.preferredQuote !== 'USDT'
+        ? 'zero_maker'
+        : cred.hasBnbFeeDiscount
+          ? 'bnb_discount'
+          : 'standard';
     if (mode === 'LIVE_SPOT' || mode === 'TESTNET_SPOT') {
       this.state.settings.allowShort = false;
     }
@@ -1451,8 +1555,69 @@ export class PulsoQuantEngine {
     };
   }
 
+  async runOmegaMultiMonthAudit({ pages1h = 3 } = {}) {
+    const colombia = await this.market.fetchColombiaMarketContext();
+    const rate = colombia.usdtCopRate || this.state.referenceUsdtCopRate || 3450;
+    const fetch1h = this.market.fetchPaginatedKlines
+      ? (sym) => this.market.fetchPaginatedKlines(sym, '1h', pages1h)
+      : (sym) => this.market.fetchKlines(sym, '1h', 1000);
+    const fetch4h = this.market.fetchPaginatedKlines
+      ? (sym) => this.market.fetchPaginatedKlines(sym, '4h', 2)
+      : (sym) => this.market.fetchKlines(sym, '4h', 500);
+
+    const [arr1h, arr4h] = await Promise.all([
+      Promise.all(TRACKED_SYMBOLS.map(fetch1h)),
+      Promise.all(TRACKED_SYMBOLS.map(fetch4h))
+    ]);
+
+    const candles1hBySymbol = Object.fromEntries(TRACKED_SYMBOLS.map((s, i) => [s, arr1h[i]]));
+    const candles4hBySymbol = Object.fromEntries(TRACKED_SYMBOLS.map((s, i) => [s, arr4h[i]]));
+    const allowShort = Boolean(this.state.settings.allowShort);
+    const capCop = this.state.initialCapitalCop || 150000;
+
+    const takerBnb = simulateOmegaMultiMonth({
+      candles1hBySymbol,
+      candles4hBySymbol,
+      capitalCop: capCop,
+      usdtCopRate: rate,
+      feeRate: 0.00075,
+      slippageRate: 0.0003,
+      allowShort
+    });
+
+    const smartMakerZero = simulateOmegaMultiMonth({
+      candles1hBySymbol,
+      candles4hBySymbol,
+      capitalCop: capCop,
+      usdtCopRate: rate,
+      feeRate: 0.0,
+      slippageRate: 0.0001,
+      allowShort
+    });
+
+    const harshStress = simulateOmegaMultiMonth({
+      candles1hBySymbol,
+      candles4hBySymbol,
+      capitalCop: capCop,
+      usdtCopRate: rate,
+      feeRate: 0.001,
+      slippageRate: 0.0005,
+      allowShort
+    });
+
+    this.lastOmega125dAudit = {
+      auditedAt: new Date().toISOString(),
+      capitalCop: capCop,
+      usdtCopRate: rate,
+      takerBnb,
+      smartMakerZero,
+      harshStress
+    };
+    return this.lastOmega125dAudit;
+  }
+
   getDashboardPayload() {
-    const activeTf = this.state.settings.interval || '15m';
+    const activeTf = this.state.settings.interval || '1h';
     const candlesBySymbol = {};
     for (const sym of TRACKED_SYMBOLS) {
       const arr = this.lastMarketSnapshot.candlesBySymbolTf?.[sym]?.[activeTf] || [];
@@ -1460,13 +1625,15 @@ export class PulsoQuantEngine {
     }
 
     return {
-      version: '5.0.0',
+      version: '6.0.0',
       generatedAt: new Date().toISOString(),
       realtime: this.realtimeStatusProvider(),
       colombia: this.lastMarketSnapshot.colombia,
       lastScanAt: this.lastMarketSnapshot.lastScanAt,
       scanCount: this.lastMarketSnapshot.scanCount,
       portfolio: this.computePortfolioSummary(),
+      omegaStatus: this.lastOmegaState || this.recomputeOmegaAutonomousState(),
+      omega125dAudit: this.lastOmega125dAudit,
       productionReadiness: this.getProductionReadiness(),
       settings: this.getMaskedSettings(),
       strategiesCatalog: Object.values(STRATEGIES),
@@ -1512,10 +1679,24 @@ function migrateOrDefaultState(loaded, capitalCop, rate) {
     return fresh;
   }
   const def = createDefaultState(loaded.initialCapitalCop || capitalCop, loaded.referenceUsdtCopRate || rate);
-  const merged = { ...def, ...loaded, version: 5 };
+  const merged = { ...def, ...loaded, version: 6 };
   merged.settings = { ...def.settings, ...(loaded.settings || {}) };
-  if (!STRATEGIES[merged.settings.strategyId]) merged.settings.strategyId = 'raschke_holy_grail';
-  if (!TIMEFRAMES.includes(merged.settings.interval)) merged.settings.interval = '15m';
+  if (Number(loaded.version || 0) < 6) {
+    // Activar automáticamente el Piloto Automático Omega v6 + Smart Limit Maker preservando posiciones abiertas y bitácora actual
+    merged.settings.autopilotOmega = true;
+    merged.settings.useSmartMaker = true;
+    merged.settings.strategyId = 'omega_autonomous_v6';
+    merged.settings.interval = '1h';
+    merged.events = merged.events || [];
+    merged.events.push({
+      time: new Date().toISOString(),
+      level: 'OMEGA_V6',
+      message:
+        'Piloto Automático Omega v6 100% Manos Libres activado: Fuerza Relativa Transversal + Escudo Anti-Serrucho CHOP + Clímax 2.25σ + Smart Limit Maker.'
+    });
+  }
+  if (!STRATEGIES[merged.settings.strategyId]) merged.settings.strategyId = 'omega_autonomous_v6';
+  if (!TIMEFRAMES.includes(merged.settings.interval)) merged.settings.interval = '1h';
   merged.settings.riskGuards = { ...def.settings.riskGuards, ...(loaded.settings?.riskGuards || {}) };
   return merged;
 }
@@ -1523,7 +1704,7 @@ function migrateOrDefaultState(loaded, capitalCop, rate) {
 function createDefaultState(capitalCop = 150000, usdtCopRate = 3520) {
   const initialUsdt = capitalCop / usdtCopRate;
   return {
-    version: 5,
+    version: 6,
     createdAt: new Date().toISOString(),
     referenceUsdtCopRate: usdtCopRate,
     initialCapitalCop: round2(capitalCop),
@@ -1539,15 +1720,18 @@ function createDefaultState(capitalCop = 150000, usdtCopRate = 3520) {
       {
         time: new Date().toISOString(),
         level: 'SYSTEM',
-        message: `Pulso Quant Pro v5.0 Asimétrico activo: Cero Martingala (1 tramo), Triple Pantalla de Elder, cosecha 45% TP1 (1.35R) + Runner 55% Chandelier ATR.`
+        message: `Pulso Quant Pro v6.0 Omega Autónomo 100% Manos Libres activo: Fuerza Relativa + Escudo Anti-Serrucho CHOP + Clímax 2.25σ + Smart Limit Maker.`
       }
     ],
     settings: {
       mode: 'PAPER_PRO',
-      strategyId: 'raschke_holy_grail',
-      interval: '15m',
+      strategyId: 'omega_autonomous_v6',
+      interval: '1h',
       feeTier: 'bnb_discount',
+      preferredQuote: 'USDT',
       autoPaperExecute: true,
+      autopilotOmega: true,
+      useSmartMaker: true,
       allowShort: true,
       enablePartialTp1: true,
       enableExchangeHardStop: true,

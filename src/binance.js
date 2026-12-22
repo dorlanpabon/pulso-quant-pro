@@ -101,6 +101,36 @@ export async function fetchMultiTimeframeKlines(symbol, timeframes = TIMEFRAMES,
   return map;
 }
 
+/**
+ * Descarga historial paginado multi-mes de Binance (ej. 3000 velas = 125 días en 1h) sin API Key.
+ */
+export async function fetchPaginatedKlines(symbol, interval = '1h', pages = 3) {
+  const safePages = Math.min(8, Math.max(1, Number(pages) || 3));
+  const cacheKey = `paginated:${symbol}:${interval}:${safePages}`;
+  const cached = getCached(cacheKey, 180_000);
+  if (cached) return cached;
+
+  let endTime = Date.now();
+  const chunks = [];
+  for (let p = 0; p < safePages; p++) {
+    const url = `${BINANCE_LIVE_URL}/api/v3/klines?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(interval)}&limit=1000&endTime=${endTime}`;
+    const raw = await fetchJson(url);
+    if (!Array.isArray(raw) || raw.length === 0) break;
+    const mapped = raw.map((row) => ({
+      openTime: Number(row[0]),
+      open: Number(row[1]),
+      high: Number(row[2]),
+      low: Number(row[3]),
+      close: Number(row[4]),
+      volume: Number(row[5]),
+      closeTime: Number(row[6])
+    }));
+    chunks.unshift(mapped);
+    endTime = mapped[0].openTime - 1;
+  }
+  return setCached(cacheKey, chunks.flat());
+}
+
 export async function fetchBookTickers(symbols = TRACKED_SYMBOLS) {
   const key = `book:${symbols.join(',')}`;
   const cached = getCached(key, 4000);
@@ -176,6 +206,38 @@ export async function fetchFuturesContext(symbols = TRACKED_SYMBOLS) {
     // Fallback silencioso si Futures público no responde
   }
   return setCached('futures-ctx', map);
+}
+
+/**
+ * Obtiene cambio porcentual de Open Interest (1h) desde el endpoint público gratuito de Binance Futures.
+ */
+export async function fetchOpenInterestContext(symbols = TRACKED_SYMBOLS) {
+  const cached = getCached('oi-ctx', 60_000);
+  if (cached) return cached;
+
+  const cryptoSyms = symbols.filter((s) => s !== 'PAXGUSDT');
+  const map = {};
+  await Promise.all(
+    cryptoSyms.map(async (sym) => {
+      try {
+        const rows = await fetchJson(
+          `${BINANCE_FAPI_LIVE_URL}/futures/data/openInterestHist?symbol=${encodeURIComponent(sym)}&period=1h&limit=2`,
+          { timeoutMs: 4500 }
+        );
+        if (Array.isArray(rows) && rows.length >= 2) {
+          const prev = Number(rows[0].sumOpenInterestValue) || Number(rows[0].sumOpenInterest) || 0;
+          const curr = Number(rows[rows.length - 1].sumOpenInterestValue) || Number(rows[rows.length - 1].sumOpenInterest) || 0;
+          map[sym] = {
+            openInterestUsd: round2(curr),
+            oiChange1hPct: prev > 0 ? round2(((curr - prev) / prev) * 100) : 0
+          };
+        }
+      } catch {
+        // Silencioso si algún par no tiene futuros perpetuos
+      }
+    })
+  );
+  return setCached('oi-ctx', map);
 }
 
 export async function fetchColombiaMarketContext() {
@@ -439,12 +501,15 @@ export async function verifyBinanceCredentials({ apiKey, apiSecret, useTestnet =
     apiKey,
     apiSecret
   });
-  const interesting = new Set(['USDT', 'COP', 'BNB', 'BTC', 'ETH', 'SOL', 'XRP', 'DOGE', 'AVAX', 'PAXG']);
+  const interesting = new Set(['USDT', 'USDC', 'FDUSD', 'COP', 'BNB', 'BTC', 'ETH', 'SOL', 'XRP', 'DOGE', 'AVAX', 'PAXG']);
   const balances = (account.balances || [])
     .filter((b) => interesting.has(b.asset) || Number(b.free) > 0 || Number(b.locked) > 0)
     .map((b) => ({ asset: b.asset, free: Number(b.free), locked: Number(b.locked) }));
   const usdtFree = balances.find((b) => b.asset === 'USDT')?.free || 0;
+  const usdcFree = balances.find((b) => b.asset === 'USDC')?.free || 0;
+  const fdusdFree = balances.find((b) => b.asset === 'FDUSD')?.free || 0;
   const bnbFree = balances.find((b) => b.asset === 'BNB')?.free || 0;
+  const preferredZeroFeeQuote = fdusdFree >= 11 ? 'FDUSD' : usdcFree >= 11 ? 'USDC' : 'USDT';
 
   return {
     connected: true,
@@ -455,6 +520,9 @@ export async function verifyBinanceCredentials({ apiKey, apiSecret, useTestnet =
     canTrade: Boolean(account.canTrade),
     canWithdraw: Boolean(account.canWithdraw),
     usdtFree: round4(usdtFree),
+    usdcFree: round4(usdcFree),
+    fdusdFree: round4(fdusdFree),
+    preferredZeroFeeQuote,
     bnbFree: round4(bnbFree),
     hasBnbFeeDiscount: bnbFree >= 0.002,
     balances
@@ -625,6 +693,19 @@ export async function placeExchangeProtectiveStop({
   return { placed: true, stopOrderId: res.orderId, stopPrice: normStop.price };
 }
 
+const ZERO_MAKER_QUOTE_PAIRS = {
+  USDC: new Set(['BTCUSDC', 'ETHUSDC', 'SOLUSDC', 'BNBUSDC', 'XRPUSDC', 'DOGEUSDC', 'AVAXUSDC']),
+  FDUSD: new Set(['BTCFDUSD', 'ETHFDUSD', 'SOLFDUSD', 'BNBFDUSD', 'XRPFDUSD', 'DOGEFDUSD'])
+};
+
+export function resolveZeroFeeSpotSymbol(symbol, preferredQuote = 'USDT') {
+  if (!preferredQuote || preferredQuote === 'USDT' || !symbol.endsWith('USDT')) return symbol;
+  const base = symbol.slice(0, -4);
+  const candidate = `${base}${preferredQuote}`;
+  if (ZERO_MAKER_QUOTE_PAIRS[preferredQuote]?.has(candidate)) return candidate;
+  return symbol;
+}
+
 export async function submitSpotOrder({
   apiKey,
   apiSecret,
@@ -633,14 +714,17 @@ export async function submitSpotOrder({
   side,
   rawQty,
   referencePrice,
-  testOnly = false
+  testOnly = false,
+  useSmartMaker = true,
+  preferredQuote = 'USDT'
 }) {
   const cleanSide = side.toUpperCase();
-  const filters = await fetchSymbolFilters(symbol, useTestnet);
+  const execSymbol = !useTestnet ? resolveZeroFeeSpotSymbol(symbol, preferredQuote) : symbol;
+  const filters = await fetchSymbolFilters(execSymbol, useTestnet);
 
   // Si vamos a VENDER en Spot real, cancelar primero cualquier orden STOP_LOSS_LIMIT abierta que bloquee el saldo libre
   if (!testOnly && cleanSide === 'SELL') {
-    await cancelOpenSymbolOrders({ apiKey, apiSecret, useTestnet, marketType: 'SPOT', symbol });
+    await cancelOpenSymbolOrders({ apiKey, apiSecret, useTestnet, marketType: 'SPOT', symbol: execSymbol });
   }
 
   const check = normalizeOrderQuantity({
@@ -653,14 +737,14 @@ export async function submitSpotOrder({
   if (!check.valid) throw new Error(`Validación de orden Spot rechazada: ${check.reason}`);
 
   const baseUrl = getBaseUrl(useTestnet);
-  const orderParams = { symbol, side: cleanSide, type: 'MARKET', quantity: check.quantityStr };
+  const marketParams = { symbol: execSymbol, side: cleanSide, type: 'MARKET', quantity: check.quantityStr };
 
-  await signedRequest({ baseUrl, method: 'POST', path: '/api/v3/order/test', params: orderParams, apiKey, apiSecret });
+  await signedRequest({ baseUrl, method: 'POST', path: '/api/v3/order/test', params: marketParams, apiKey, apiSecret });
   if (testOnly) {
     return {
       testedOnly: true,
-      symbol,
-      side: orderParams.side,
+      symbol: execSymbol,
+      side: marketParams.side,
       quantity: check.quantity,
       quantityStr: check.quantityStr,
       notionalUsdt: check.notionalUsdt,
@@ -668,7 +752,78 @@ export async function submitSpotOrder({
     };
   }
 
-  const result = await signedRequest({ baseUrl, method: 'POST', path: '/api/v3/order', params: orderParams, apiKey, apiSecret });
+  let result = null;
+  let usedMaker = false;
+
+  // Intento 1: Smart Limit Maker (Post-Only LIMIT_MAKER -> 0.00% Maker Fee en pares promo USDC/FDUSD y cero cruce de spread)
+  if (useSmartMaker) {
+    try {
+      const books = await fetchBookTickers([execSymbol]).catch(() => ({}));
+      const book = books[execSymbol];
+      const rawMakerPrice =
+        cleanSide === 'BUY'
+          ? book?.bidPrice || referencePrice * 0.9999
+          : book?.askPrice || referencePrice * 1.0001;
+      const normP = normalizeOrderPrice({
+        rawPrice: rawMakerPrice,
+        tickSize: filters.tickSize,
+        roundDirection: cleanSide === 'BUY' ? 'down' : 'up'
+      });
+
+      if (normP.valid) {
+        const makerOrder = await signedRequest({
+          baseUrl,
+          method: 'POST',
+          path: '/api/v3/order',
+          params: {
+            symbol: execSymbol,
+            side: cleanSide,
+            type: 'LIMIT_MAKER',
+            quantity: check.quantityStr,
+            price: normP.priceStr
+          },
+          apiKey,
+          apiSecret
+        });
+
+        if (makerOrder.status === 'FILLED') {
+          result = makerOrder;
+          usedMaker = true;
+        } else if (makerOrder.orderId) {
+          await new Promise((r) => setTimeout(r, 1600));
+          const statusCheck = await signedRequest({
+            baseUrl,
+            method: 'GET',
+            path: '/api/v3/order',
+            params: { symbol: execSymbol, orderId: makerOrder.orderId },
+            apiKey,
+            apiSecret
+          });
+          if (statusCheck.status === 'FILLED') {
+            result = statusCheck;
+            usedMaker = true;
+          } else {
+            await signedRequest({
+              baseUrl,
+              method: 'DELETE',
+              path: '/api/v3/order',
+              params: { symbol: execSymbol, orderId: makerOrder.orderId },
+              apiKey,
+              apiSecret
+            }).catch(() => {});
+          }
+        }
+      }
+    } catch {
+      // Fallback transparente a MARKET si LIMIT_MAKER cruza el libro en milisegundos
+      result = null;
+    }
+  }
+
+  // Fallback inmediato garantizado si LIMIT_MAKER no se llenó al instante
+  if (!result) {
+    result = await signedRequest({ baseUrl, method: 'POST', path: '/api/v3/order', params: marketParams, apiKey, apiSecret });
+  }
   const executedQty = Number(result.executedQty || check.quantity);
   const quoteQty = Number(result.cummulativeQuoteQty || check.notionalUsdt);
   const avgFillPrice = executedQty > 0 && quoteQty > 0 ? quoteQty / executedQty : referencePrice;
@@ -691,6 +846,8 @@ export async function submitSpotOrder({
 
   return {
     testedOnly: false,
+    executedSymbol: execSymbol,
+    executionStyle: usedMaker ? 'LIMIT_MAKER_0_SLIP' : 'MARKET_FALLBACK',
     orderId: result.orderId,
     status: result.status,
     executedQty,

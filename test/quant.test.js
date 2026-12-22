@@ -15,6 +15,7 @@ import {
   elderRay,
   vwapRolling,
   hurstExponent,
+  choppinessIndex,
   computeIndicatorBundle
 } from '../src/indicators.js';
 import { evaluateLegendsCouncil, computeFractionalKelly } from '../src/legends.js';
@@ -26,7 +27,13 @@ import {
   runMonteCarloBootstrap,
   evaluateProductionReadiness
 } from '../src/forward-benchmark.js';
-import { scanTriangularArbitrage } from '../src/binance.js';
+import {
+  evaluateOmegaAutonomousState,
+  simulateOmegaMultiMonth,
+  computeVolatilityTargetedSize,
+  FULL_UNIVERSE
+} from '../src/autonomous-omega.js';
+import { scanTriangularArbitrage, resolveZeroFeeSpotSymbol } from '../src/binance.js';
 
 function makeSyntheticCandles(count = 340, base = 100, trendPerBar = 0.04) {
   const candles = [];
@@ -94,6 +101,8 @@ test('indicators: cero look-ahead bias en donchianPrev + nuevos indicadores inst
   assert.ok(vwapRolling(candles, 48).vwap[70] > 0);
   const h = hurstExponent(closes, 64)[80];
   assert.ok(h >= 0.2 && h <= 0.8);
+  const ch = choppinessIndex(candles, 14)[60];
+  assert.ok(ch >= 0 && ch <= 100);
 });
 
 test('legends + ai-brain: Consejo de 8 Traders, 1/4 Kelly, ML Walk-Forward y Matriz 5m/15m/30m/1h', () => {
@@ -218,6 +227,39 @@ test('forward-benchmark v5: simulación multi-activo, Monte Carlo 500x y Semáfo
   });
   assert.equal(ready.readyForRealMoney, true);
   assert.equal(ready.passedGatesCount, 5);
+});
+
+test('omega v6 autónomo: Fuerza Relativa Transversal, Choppiness Gate, tamaño por volatilidad y pares 0% Maker', () => {
+  assert.equal(resolveZeroFeeSpotSymbol('BTCUSDT', 'USDC'), 'BTCUSDC');
+  assert.equal(resolveZeroFeeSpotSymbol('SOLUSDT', 'FDUSD'), 'SOLFDUSD');
+  assert.equal(resolveZeroFeeSpotSymbol('PAXGUSDT', 'USDC'), 'PAXGUSDT');
+
+  const sizing = computeVolatilityTargetedSize({ equityUsdt: 100, entryPrice: 100, stopLoss: 98, riskFraction: 0.01 });
+  assert.ok(sizing.suggestedUsdt > 5 && sizing.suggestedUsdt <= 50);
+
+  const candles1hBySymbol = {};
+  FULL_UNIVERSE.forEach((sym, idx) => {
+    candles1hBySymbol[sym] = makeSyntheticCandles(280, 100 + idx * 10, 0.12 + idx * 0.01);
+  });
+
+  const omega = evaluateOmegaAutonomousState({
+    candles1hBySymbol,
+    equityUsdt: 45,
+    usdtCopRate: 3450
+  });
+  assert.equal(omega.ready, true);
+  assert.equal(omega.leaders.length, 3);
+  assert.equal(omega.laggards.length, 3);
+
+  const multi = simulateOmegaMultiMonth({
+    candles1hBySymbol,
+    capitalCop: 150000,
+    usdtCopRate: 3450,
+    feeRate: 0.0,
+    slippageRate: 0.0001
+  });
+  assert.equal(multi.initialCapitalCop, 150000);
+  assert.ok(Math.abs(multi.initialCapitalCop + multi.netPnlCop - multi.finalCapitalCop) <= 0.15);
 });
 
 test('arbitrage: detecta ciclo neto positivo y descarta ciclo absorbido por comisiones', async () => {

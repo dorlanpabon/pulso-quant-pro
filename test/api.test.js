@@ -202,6 +202,14 @@ test('API v3 integración: TP1 tick-a-tick tiempo real, SSE stream, seguridad PI
     assert.equal(fwRes.ok, true);
     assert.ok(fwRes.data.suite.resultsByTf['15m']);
 
+    const omegaAuditRes = await fetch(`${baseUrl}/api/omega/audit-125d`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pages1h: 1 })
+    }).then((r) => r.json());
+    assert.equal(omegaAuditRes.ok, true);
+    assert.equal(omegaAuditRes.data.smartMakerZero.initialCapitalCop, 200000);
+
     // 5C. Flujo Dinero Real: Escudo Anti-Retiros + Tope Capital Piloto + Orden TP1 y SL Nativo en Binance
     engine.market.mockWithdrawEnabled = true;
     const unsafePilot = await fetch(`${baseUrl}/api/binance/activate-live-pilot`, {

@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light dark">
-  <title>PULSO QUANT PRO v5.0 — Motor Asimétrico Sin Martingala · Tiempo Real (5m/15m/30m/1h) · Semáforo Producción</title>
+  <title>PULSO QUANT PRO v6.0 — Piloto Automático Omega 24/7 (100% Manos Libres) · Smart Limit Maker</title>
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
@@ -12,8 +12,8 @@
     <div class="brand-group">
       <div class="brand-mark" aria-hidden="true">PQ</div>
       <div>
-        <h1 class="brand-title">PULSO QUANT PRO <span class="badge-ver">v5.0 ASIMÉTRICO · CERO MARTINGALA</span></h1>
-        <p class="brand-subtitle">Triple Pantalla Elder · Cosecha 45% TP1 (1.35R) + Runner 55% · Semáforo 5 Puertas Dinero Real</p>
+        <h1 class="brand-title">PULSO QUANT PRO <span class="badge-ver">v6.0 OMEGA AUTÓNOMO 24/7 · MANOS LIBRES</span></h1>
+        <p class="brand-subtitle">Fuerza Relativa Transversal · Escudo Anti-Serrucho CHOP · Clímax 2.25σ + Smart Limit Maker 0%</p>
       </div>
     </div>
 
@@ -108,6 +108,17 @@
       <!-- PANEL 1: RADAR EN TIEMPO REAL MULTI-TEMPORALIDAD -->
       <div role="tabpanel" id="panel-live" aria-labelledby="tab-live" tabindex="0">
         <div class="panel-card">
+          <div id="omega-autopilot-banner" class="winner-banner">
+            <div>
+              <span class="eyebrow">PILOTO AUTOMÁTICO OMEGA v6 ACTIVO (100% MANOS LIBRES · SIN INTERVENCIÓN MANUAL)</span>
+              <h3 id="omega-regime-headline">Analizando Amplitud Global y Choppiness Index en 8 activos...</h3>
+              <p id="omega-leaders-line" class="muted">Sincronizando Ranking de Fuerza Relativa, Open Interest y Escudo 4h...</p>
+            </div>
+            <div class="inline-actions">
+              <span id="omega-maker-pill" class="tag tag-ok">SMART LIMIT MAKER ACTIVO</span>
+            </div>
+          </div>
+
           <div class="panel-header-row">
             <div>
               <h2>Radar Multi-Temporalidad en Tiempo Real (5m · 15m · 30m · 1h)</h2>
@@ -431,6 +442,7 @@
                 <p id="prod-verdict-badge" class="muted" role="status" aria-live="polite">Evaluando puertas institucionales...</p>
               </div>
               <div class="controls-inline">
+                <button type="button" id="btn-run-omega-125d" class="btn btn-ok">Auditar 125 Días Omega v6 (4 Meses)</button>
                 <button type="button" id="btn-run-forward-suite" class="btn btn-primary">Ejecutar Prueba Forward + Estrés (5m·15m·30m·1h)</button>
               </div>
             </div>
@@ -458,6 +470,28 @@
                   <tr><td colspan="4" class="muted">Cargando estado del Semáforo Institucional...</td></tr>
                 </tbody>
               </table>
+            </div>
+
+            <div id="omega-125d-box" hidden>
+              <h4 id="omega-125d-caption" class="section-sub">Auditoría Multi-Mes Real (125 Días · 3.000 Velas 1h + 4h × 8 Pares · Ago → Dic)</h4>
+              <div tabindex="0" role="region" aria-labelledby="omega-125d-caption" class="table-wrapper">
+                <table class="labeled-responsive-table omega-audit-table">
+                  <caption class="sr-only">Resultados de 125 días del motor autónomo Omega v6 mes a mes</caption>
+                  <thead>
+                    <tr>
+                      <th>Escenario de Ejecución</th>
+                      <th>Ops</th>
+                      <th>Win Rate</th>
+                      <th>Profit Factor</th>
+                      <th>Neto Total COP</th>
+                      <th>Prueba Ciega OOS (40%)</th>
+                      <th>Max Drawdown</th>
+                      <th>Meses Completos (Sep · Oct · Nov · Dic)</th>
+                    </tr>
+                  </thead>
+                  <tbody id="omega-125d-tbody"></tbody>
+                </table>
+              </div>
             </div>
 
             <div id="forward-suite-box" hidden>

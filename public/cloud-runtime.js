@@ -10,9 +10,10 @@ import { LEGENDS_CATALOG } from './vendor/legends.js';
 import { evaluateMultiTimeframeMatrix, generateExecutiveAiThesis, TIMEFRAMES } from './vendor/ai-brain.js';
 import { runTournament } from './vendor/backtest.js';
 import { runRollingForwardSuite, evaluateProductionReadiness } from './vendor/forward-benchmark.js';
+import { evaluateOmegaAutonomousState, simulateOmegaMultiMonth } from './vendor/autonomous-omega.js';
 
 const TRACKED_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'XRPUSDT', 'DOGEUSDT', 'AVAXUSDT', 'PAXGUSDT'];
-const STORAGE_KEY = 'pulso_cloud_state_v50_asym';
+const STORAGE_KEY = 'pulso_cloud_state_v60_omega';
 const BINANCE = 'https://api.binance.com';
 
 const TRIANGULAR_ROUTES = [
@@ -45,7 +46,10 @@ export class BrowserCloudEngine {
     this.bookTickers = {};
     this.tickers24h = {};
     this.candlesBySymbolTf = {};
+    this.candles4hBySymbol = {};
     this.mtfMatrix = [];
+    this.lastOmegaState = null;
+    this.lastOmega125dAudit = null;
     this.lastTournament = null;
     this.lastForwardSuite = null;
     this.lastCloseCooldown = new Map();
@@ -93,15 +97,17 @@ export class BrowserCloudEngine {
         {
           time: new Date().toISOString(),
           level: 'CLOUD',
-          message: 'Pulso v5.0 Asimétrico Cloud 24/7 activo: Cero Martingala (1 tramo), Triple Pantalla de Elder y Cosecha 45% TP1 + Runner 55%.'
+          message: 'Pulso v6.0 Omega Autónomo Cloud 24/7 activo: Fuerza Relativa Transversal + Escudo Anti-Serrucho CHOP + Clímax 2.25σ.'
         }
       ],
       settings: {
         mode: 'PAPER_PRO',
-        strategyId: 'raschke_holy_grail',
-        interval: '15m',
+        strategyId: 'omega_autonomous_v6',
+        interval: '1h',
         feeTier: 'bnb_discount',
         autoPaperExecute: true,
+        autopilotOmega: true,
+        useSmartMaker: true,
         allowShort: true,
         enablePartialTp1: true,
         riskGuards: { maxDailyLossPct: 3.5, maxDrawdownPct: 8.0, maxOpenPositions: 2 }
@@ -198,18 +204,23 @@ export class BrowserCloudEngine {
     };
     this.state.referenceUsdtCopRate = this.colombia.usdtCopRate;
 
-    // Descargar 4 temporalidades (5m, 15m, 30m, 1h) para los 8 pares
+    // Descargar 4 temporalidades (5m, 15m, 30m, 1h) + marea 4h para los 8 pares
     await Promise.all(
       TRACKED_SYMBOLS.map(async (sym) => {
-        const arr = await Promise.all(TIMEFRAMES.map((tf) => this.fetchKlines(sym, tf, 300)));
+        const [arr, h4] = await Promise.all([
+          Promise.all(TIMEFRAMES.map((tf) => this.fetchKlines(sym, tf, 300))),
+          this.fetchKlines(sym, '4h', 220).catch(() => [])
+        ]);
         this.candlesBySymbolTf[sym] = Object.fromEntries(TIMEFRAMES.map((tf, idx) => [tf, arr[idx]]));
+        this.candles4hBySymbol[sym] = h4;
       })
     );
 
     this.mtfMatrix = TRACKED_SYMBOLS.map((sym) => this.computeMatrixRow(sym)).filter(Boolean);
+    this.recomputeOmegaState();
     this.autoAllocateBestSignals();
     this.saveState();
-    this.onMatrix({ mtfMatrix: this.mtfMatrix });
+    this.onMatrix({ mtfMatrix: this.mtfMatrix, omegaStatus: this.lastOmegaState });
     return this.getDashboard();
   }
 
@@ -368,45 +379,55 @@ export class BrowserCloudEngine {
     }
   }
 
+  recomputeOmegaState() {
+    const candles1hBySymbol = {};
+    for (const s of TRACKED_SYMBOLS) {
+      if (this.candlesBySymbolTf?.[s]?.['1h']) candles1hBySymbol[s] = this.candlesBySymbolTf[s]['1h'];
+    }
+    const p = this.computePortfolio();
+    this.lastOmegaState = evaluateOmegaAutonomousState({
+      candles1hBySymbol,
+      candles4hBySymbol: this.candles4hBySymbol,
+      feeRate: this.getFeeRate(),
+      slippageRate: 0.00015,
+      allowShort: Boolean(this.state.settings.allowShort),
+      equityUsdt: p.totalEquityUsdt || 43.7,
+      usdtCopRate: this.colombia.usdtCopRate,
+      maxOpenPositions: this.state.settings.riskGuards.maxOpenPositions || 2
+    });
+    return this.lastOmegaState;
+  }
+
   autoAllocateBestSignals() {
     if (!this.state.settings.autoPaperExecute) return;
     const maxPos = this.state.settings.riskGuards.maxOpenPositions || 2;
     if (this.state.positions.length >= maxPos) return;
     const now = Date.now();
 
-    const cands = this.mtfMatrix
-      .filter((r) => {
-        if (!r || r.masterAction === 'HOLD' || r.antiChaseBlocked) return false;
-        if (!r.bestCertification?.certified) return false;
-        if (this.state.positions.find((p) => p.symbol === r.symbol)) return false;
-        const side = r.masterAction === 'SELL' ? 'SHORT' : 'LONG';
-        if (side === 'SHORT' && !this.state.settings.allowShort) return false;
-        if (now - (this.lastCloseCooldown.get(r.symbol) || 0) < 180_000) return false;
-        return (r.bestCertification.profitFactor || 0) >= 1.3;
-      })
-      .sort(
-        (a, b) =>
-          (b.bestCertification?.profitFactor || 1) * Math.max(50, b.bestCertification?.historicalWinRatePct || 50) -
-          (a.bestCertification?.profitFactor || 1) * Math.max(50, a.bestCertification?.historicalWinRatePct || 50)
-      );
+    const omega = this.recomputeOmegaState();
+    if (!omega?.ready || !omega.candidates?.length) return;
 
-    for (const r of cands) {
+    for (const cand of omega.candidates) {
       if (this.state.positions.length >= maxPos) break;
-      const stratId = r.bestCertification?.recommendedStrategyId || 'raschke_holy_grail';
+      if (this.state.positions.find((p) => p.symbol === cand.symbol)) continue;
+      if (cand.side === 'SHORT' && !this.state.settings.allowShort) continue;
+      if (now - (this.lastCloseCooldown.get(cand.symbol) || 0) < 3600_000) continue;
+
       const slots = Math.max(1, maxPos - this.state.positions.length);
-      const slotUsdt = this.state.cashUsdt / slots;
-      const allocUsdt = Math.min(this.state.cashUsdt, Math.max(BINANCE_MIN_NOTIONAL_USDT * 1.2, slotUsdt * 0.9));
-      if (allocUsdt < BINANCE_MIN_NOTIONAL_USDT * 1.1) break;
+      const maxSlotUsdt = (this.state.cashUsdt / slots) * 0.94;
+      const allocUsdt = Math.min(this.state.cashUsdt, maxSlotUsdt, cand.suggestedUsdt);
+      if (allocUsdt < BINANCE_MIN_NOTIONAL_USDT * 1.1) continue;
+
       this.openPosition({
-        symbol: r.symbol,
-        side: r.masterAction === 'SELL' ? 'SHORT' : 'LONG',
+        symbol: cand.symbol,
+        side: cand.side,
         amountUsdt: allocUsdt,
-        strategyId: stratId,
+        strategyId: 'omega_autonomous_v6',
         trancheSizeUsdt: allocUsdt,
-        tp1: r.tradePlan.tp1,
-        tp2: r.tradePlan.tp2,
-        stopLoss: r.tradePlan.stopLoss,
-        reason: `Setup Asimétrico Cloud v5 (${r.bestCertification.historicalWinRatePct}% WR · PF ${r.bestCertification.profitFactor})`
+        tp1: cand.tp1,
+        tp2: cand.tp2,
+        stopLoss: cand.stopLoss,
+        reason: cand.reason
       });
     }
   }
@@ -703,18 +724,58 @@ export class BrowserCloudEngine {
     };
   }
 
+  async fetchPaginated1h(symbol, pages = 3) {
+    let endTime = Date.now();
+    const chunks = [];
+    for (let p = 0; p < pages; p++) {
+      const raw = await this.fetchJson(`${BINANCE}/api/v3/klines?symbol=${symbol}&interval=1h&limit=1000&endTime=${endTime}`);
+      if (!Array.isArray(raw) || !raw.length) break;
+      const mapped = raw.map((r) => ({
+        openTime: Number(r[0]), open: Number(r[1]), high: Number(r[2]), low: Number(r[3]),
+        close: Number(r[4]), volume: Number(r[5]), closeTime: Number(r[6])
+      }));
+      chunks.unshift(mapped);
+      endTime = mapped[0].openTime - 1;
+    }
+    return chunks.flat();
+  }
+
+  async runOmegaMultiMonthAudit({ pages1h = 3 } = {}) {
+    const [arr1h, arr4h] = await Promise.all([
+      Promise.all(TRACKED_SYMBOLS.map((s) => this.fetchPaginated1h(s, pages1h))),
+      Promise.all(TRACKED_SYMBOLS.map((s) => this.fetchKlines(s, '4h', 800)))
+    ]);
+    const candles1hBySymbol = Object.fromEntries(TRACKED_SYMBOLS.map((s, i) => [s, arr1h[i]]));
+    const candles4hBySymbol = Object.fromEntries(TRACKED_SYMBOLS.map((s, i) => [s, arr4h[i]]));
+    const capCop = this.state.initialCapitalCop || 150000;
+    const rate = this.colombia.usdtCopRate || 3450;
+    const allowShort = Boolean(this.state.settings.allowShort);
+
+    this.lastOmega125dAudit = {
+      auditedAt: new Date().toISOString(),
+      capitalCop: capCop,
+      usdtCopRate: rate,
+      takerBnb: simulateOmegaMultiMonth({ candles1hBySymbol, candles4hBySymbol, capitalCop: capCop, usdtCopRate: rate, feeRate: 0.00075, slippageRate: 0.0003, allowShort }),
+      smartMakerZero: simulateOmegaMultiMonth({ candles1hBySymbol, candles4hBySymbol, capitalCop: capCop, usdtCopRate: rate, feeRate: 0.0, slippageRate: 0.0001, allowShort }),
+      harshStress: simulateOmegaMultiMonth({ candles1hBySymbol, candles4hBySymbol, capitalCop: capCop, usdtCopRate: rate, feeRate: 0.001, slippageRate: 0.0005, allowShort })
+    };
+    return this.lastOmega125dAudit;
+  }
+
   getDashboard() {
-    const activeTf = this.state.settings.interval || '15m';
+    const activeTf = this.state.settings.interval || '1h';
     const candlesBySymbol = {};
     for (const s of TRACKED_SYMBOLS) {
       candlesBySymbol[s] = (this.candlesBySymbolTf?.[s]?.[activeTf] || []).slice(-110);
     }
     return {
-      version: '5.0.0-cloud',
+      version: '6.0.0-cloud',
       cloudAutonomous: true,
       realtime: this.getRealtimeStatus(),
       colombia: this.colombia,
       portfolio: this.computePortfolio(),
+      omegaStatus: this.lastOmegaState || this.recomputeOmegaState(),
+      omega125dAudit: this.lastOmega125dAudit,
       productionReadiness: this.getProductionReadiness(),
       settings: { ...this.state.settings, hasBinanceKeys: false, hasTelegram: false, hasGeminiKey: false },
       strategiesCatalog: Object.values(STRATEGIES),

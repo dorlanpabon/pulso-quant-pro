@@ -396,6 +396,43 @@ export function hurstExponent(closes, window = 64) {
 }
 
 /**
+ * Choppiness Index (CHOP 14) de E.W. Dreiss (0..100):
+ * CHOP > 58 -> mercado lateral / ruido fractal (congelar momentum);
+ * CHOP < 48 -> tendencia direccional limpia.
+ */
+export function choppinessIndex(candles, period = 14) {
+  const n = candles.length;
+  const out = new Array(n).fill(null);
+  if (period <= 1 || n <= period) return out;
+
+  const tr = new Array(n).fill(0);
+  const logP = Math.log10(period);
+  for (let i = 0; i < n; i++) {
+    const c = candles[i];
+    if (i === 0) {
+      tr[i] = c.high - c.low;
+    } else {
+      const pc = candles[i - 1].close;
+      tr[i] = Math.max(c.high - c.low, Math.abs(c.high - pc), Math.abs(c.low - pc));
+    }
+    if (i >= period) {
+      let sumTr = 0;
+      let hi = -Infinity;
+      let lo = Infinity;
+      for (let k = i - period + 1; k <= i; k++) {
+        sumTr += tr[k];
+        if (candles[k].high > hi) hi = candles[k].high;
+        if (candles[k].low < lo) lo = candles[k].low;
+      }
+      const range = Math.max(1e-9, hi - lo);
+      const val = 100 * ((Math.log10(Math.max(range, sumTr)) - Math.log10(range)) / logP);
+      out[i] = Math.max(0, Math.min(100, val));
+    }
+  }
+  return out;
+}
+
+/**
  * Precalcula todos los indicadores de una serie de velas de una sola pasada.
  */
 export function computeIndicatorBundle(candles) {
@@ -424,6 +461,7 @@ export function computeIndicatorBundle(candles) {
   const elderData = elderRay(candles, 13);
   const vwap48 = vwapRolling(candles, 48);
   const hurst = hurstExponent(closes, 64);
+  const chop14 = choppinessIndex(candles, 14);
   const volSma20 = sma(volumes, 20);
 
   return {
@@ -454,6 +492,7 @@ export function computeIndicatorBundle(candles) {
     elder: elderData,
     vwap48,
     hurst,
+    chop14,
     volSma20
   };
 }

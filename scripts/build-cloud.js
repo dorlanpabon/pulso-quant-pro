@@ -15,7 +15,8 @@ const SHARED_MODULES = [
   'strategies.js',
   'backtest.js',
   'ai-brain.js',
-  'forward-benchmark.js'
+  'forward-benchmark.js',
+  'autonomous-omega.js'
 ];
 
 await fs.mkdir(outDir, { recursive: true });

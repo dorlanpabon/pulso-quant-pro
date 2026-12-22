@@ -686,6 +686,16 @@ select:user-invalid {
   --label-3: "Estado";
 }
 
+.omega-audit-table {
+  --label-2: "Ops";
+  --label-3: "Win Rate";
+  --label-4: "Profit Factor";
+  --label-5: "Neto Total COP";
+  --label-6: "Prueba Ciega OOS (40%)";
+  --label-7: "Max Drawdown";
+  --label-8: "Meses Completos";
+}
+
 .winner-banner {
   display: flex;
   flex-wrap: wrap;

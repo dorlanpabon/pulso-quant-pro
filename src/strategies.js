@@ -9,6 +9,17 @@ import { computeIndicatorBundle } from './indicators.js';
 import { evaluateLegendsCouncil } from './legends.js';
 
 export const STRATEGIES = {
+  omega_autonomous_v6: {
+    id: 'omega_autonomous_v6',
+    name: 'Piloto Automático Omega v6 (All-Weather · Fuerza Relativa + Anti-Serrucho + Smart Maker)',
+    shortName: 'Omega Autónomo v6',
+    profile: 'Insignia v6 · 100% Manos Libres · 4/4 Meses Completos Rentables (1h+4h)',
+    maxTranches: 1,
+    tp1Fraction: 0.45,
+    supportsShort: true,
+    description:
+      'Meta-motor institucional 100% autónomo: mide Amplitud Global y Choppiness Index (bloquea días laterales), opera únicamente los Top 3 Líderes en alcista o Rezagados en bajista + Sniper de Clímax 2.25σ con escudo 4h y tamaño por volatilidad.'
+  },
   sniper_elite_90: {
     id: 'sniper_elite_90',
     name: 'Francotirador Institucional v5 (Asimétrico · Cero Martingala)',
@@ -340,7 +351,10 @@ export function evaluateStrategyAt({
 
   // 3. BÚSQUEDA DE NUEVA ENTRADA ASIMÉTRICA (1 TRAMO · CERO PROMEDIO EN PERDEDORAS)
   let activeId = strategyId;
-  if (strategyId === 'ensemble_regime') {
+  if (strategyId === 'omega_autonomous_v6') {
+    const sChop = ind.chop14?.[i] ?? 55;
+    activeId = sChop <= 56 ? 'sniper_elite_90' : 'connors_rsi2';
+  } else if (strategyId === 'ensemble_regime') {
     if (adx14 >= 23) activeId = 'raschke_holy_grail';
     else if (adx14 >= 19) activeId = 'sniper_elite_90';
     else activeId = 'connors_rsi2';

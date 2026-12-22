@@ -1,7 +1,7 @@
 {
   "name": "pulso-quant-pro",
-  "version": "5.0.0",
-  "description": "Plataforma cuantitativa en tiempo real (WebSocket + SSE), multi-temporalidad (5m/15m/30m/1h), 8 Traders Legendarios e IA Dual para Binance Colombia",
+  "version": "6.0.0",
+  "description": "Motor Cuantitativo Autónomo 24/7 (Omega v6 All-Weather + Smart Limit Maker 0% + IA Dual) para Binance Colombia",
   "type": "module",
   "main": "src/server.js",
   "scripts": {

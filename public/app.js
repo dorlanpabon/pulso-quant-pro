@@ -45,6 +45,7 @@ async function handleCloudApi(path, options = {}) {
   if (path === '/api/tournament') return eng.runTournament(body);
   if (path === '/api/production-readiness') return eng.getProductionReadiness();
   if (path === '/api/forward-test') return eng.runForwardSuite(body);
+  if (path === '/api/omega/audit-125d') return eng.runOmegaMultiMonthAudit(body);
   if (path === '/api/arbitrage') return eng.runArbitrage();
   if (path === '/api/fees/calculate') return eng.calculateFees(body);
   if (path === '/api/ai/analyze') return eng.analyzeAi(body.symbol || 'BTCUSDT');
@@ -257,6 +258,10 @@ function connectRealtimeStream() {
     const data = JSON.parse(ev.data);
     if (!state.dashboard || !data.mtfMatrix) return;
     state.dashboard.mtfMatrix = data.mtfMatrix;
+    if (data.omegaStatus) {
+      state.dashboard.omegaStatus = data.omegaStatus;
+      renderOmegaAutopilot(data.omegaStatus);
+    }
     renderMtfTable(data.mtfMatrix);
     renderLegendsCouncil();
   });
@@ -335,6 +340,8 @@ function renderDashboard() {
   if (d.settings.telegramChatId) document.getElementById('set-tg-chat').value = d.settings.telegramChatId;
 
   renderMtfTable(d.mtfMatrix || []);
+  if (d.omegaStatus) renderOmegaAutopilot(d.omegaStatus);
+  if (d.omega125dAudit) renderOmega125dAudit(d.omega125dAudit);
   renderOpenPositions(d.portfolio.openPositions || []);
   renderClosedTrades(d.portfolio.closedTrades || []);
   renderEvents(d.events || []);
@@ -838,6 +845,83 @@ async function loadProductionInfo() {
   }
 }
 
+function renderOmegaAutopilot(omega) {
+  const headEl = document.getElementById('omega-regime-headline');
+  const lineEl = document.getElementById('omega-leaders-line');
+  if (!headEl || !lineEl || !omega) return;
+
+  headEl.textContent = omega.globalRegimeLabel || 'Piloto Automático Omega v6 monitoreando 24/7';
+  const leaders = (omega.leaders || []).join(', ') || '--';
+  const laggards = (omega.laggards || []).join(', ') || '--';
+  const activeCands = (omega.candidates || []).length;
+  const carryTxt = omega.fundingCarryOpportunities?.length
+    ? ` · Carry Delta-Neutral disponible: ${omega.fundingCarryOpportunities[0].symbol} (${omega.fundingCarryOpportunities[0].annualizedAprPct}% APR)`
+    : '';
+  lineEl.textContent = `Top 3 Líderes Fuerza Relativa: ${leaders} · Top 3 Rezagados: ${laggards} · Señales autónomas listas ahora: ${activeCands}${carryTxt}`;
+}
+
+function renderOmega125dAudit(audit) {
+  const box = document.getElementById('omega-125d-box');
+  const tbody = document.getElementById('omega-125d-tbody');
+  if (!box || !tbody || !audit) return;
+
+  box.hidden = false;
+  const rows = [
+    ['Smart Limit Maker 0.00% (USDC/FDUSD Post-Only)', audit.smartMakerZero],
+    ['Taker con BNB 0.075% + 0.03% Slippage', audit.takerBnb],
+    ['Prueba Estrés Severa (0.10% Fee + 0.05% Doble Slip)', audit.harshStress]
+  ];
+
+  tbody.innerHTML = rows
+    .filter(([, r]) => Boolean(r))
+    .map(([label, r]) => {
+      const cls = r.netPnlCop >= 0 ? 'text-ok' : 'text-danger';
+      const oosCls = r.outOfSample?.netPnlCop >= 0 ? 'text-ok' : 'text-danger';
+      const monthsStr = Object.entries(r.monthlyBreakdown || {})
+        .filter(([m]) => m >= '2026-09')
+        .map(([m, val]) => `${m}: ${fmtSignedCop(val)}`)
+        .join(' · ');
+      return `
+        <tr>
+          <th>${escapeHtml(label)}</th>
+          <td>${r.totalTrades}</td>
+          <td>${r.winRatePct}%</td>
+          <td>${r.profitFactor}</td>
+          <td class="${cls}">${fmtSignedCop(r.netPnlCop)} (${fmtPct(r.netReturnPct)})</td>
+          <td class="${oosCls}">${r.outOfSample?.winRatePct ?? 0}% WR (${fmtSignedCop(r.outOfSample?.netPnlCop ?? 0)})</td>
+          <td>${r.maxDrawdownPct}%</td>
+          <td>${escapeHtml(monthsStr)}</td>
+        </tr>
+      `;
+    })
+    .join('');
+}
+
+async function handleRunOmega125dAudit() {
+  const btn = document.getElementById('btn-run-omega-125d');
+  const prog = document.getElementById('prod-gate-progress');
+  btn.disabled = true;
+  btn.textContent = 'Auditando 125 días reales (24.000 velas)...';
+  prog.removeAttribute('value');
+  try {
+    const audit = await api('/api/omega/audit-125d', {
+      method: 'POST',
+      body: JSON.stringify({ pages1h: 3 })
+    });
+    if (state.dashboard) state.dashboard.omega125dAudit = audit;
+    renderOmega125dAudit(audit);
+    if (state.dashboard?.productionReadiness) renderProductionReadiness(state.dashboard.productionReadiness);
+    showToast(`Auditoría 125 días completada: Smart Maker ${fmtSignedCop(audit.smartMakerZero.netPnlCop)} (${fmtPct(audit.smartMakerZero.netReturnPct)}).`);
+  } catch (err) {
+    if (state.dashboard?.productionReadiness) renderProductionReadiness(state.dashboard.productionReadiness);
+    else prog.value = 1;
+    showToast(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Auditar 125 Días Omega v6 (4 Meses)';
+  }
+}
+
 function renderProductionReadiness(readiness) {
   if (!readiness) return;
   const prog = document.getElementById('prod-gate-progress');
@@ -996,6 +1080,7 @@ async function boot() {
   document.getElementById('btn-ai-thesis').addEventListener('click', handleAiThesis);
   document.getElementById('btn-run-tournament').addEventListener('click', handleRunTournament);
   document.getElementById('btn-run-forward-suite').addEventListener('click', handleRunForwardSuite);
+  document.getElementById('btn-run-omega-125d').addEventListener('click', handleRunOmega125dAudit);
   document.getElementById('btn-apply-winner').addEventListener('click', async () => {
     if (!state.tournament?.winner) return;
     const w = state.tournament.winner;
@@ -1271,6 +1356,10 @@ async function boot() {
         onMatrix: (data) => {
           if (!state.dashboard) return;
           state.dashboard.mtfMatrix = data.mtfMatrix;
+          if (data.omegaStatus) {
+            state.dashboard.omegaStatus = data.omegaStatus;
+            renderOmegaAutopilot(data.omegaStatus);
+          }
           renderMtfTable(data.mtfMatrix);
           renderLegendsCouncil();
         },

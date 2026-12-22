@@ -234,6 +234,14 @@ async function handleApiRequest({ req, res, pathname, method, url, engine, produ
     return sendJson(res, 200, { ok: true, data });
   }
 
+  if (method === 'POST' && pathname === '/api/omega/audit-125d') {
+    const body = await readJsonBody(req);
+    const data = await engine.runOmegaMultiMonthAudit({
+      pages1h: Math.min(5, Math.max(1, Number(body.pages1h) || 3))
+    });
+    return sendJson(res, 200, { ok: true, data });
+  }
+
   if (method === 'POST' && pathname === '/api/trade/open') {
     const body = await readJsonBody(req);
     const pos = await engine.openPosition({
