@@ -485,60 +485,119 @@
           </section>
 
           <div class="two-col">
-            <form id="settings-form" class="card form-stack">
-              <h3>1. Modo de Operación (Prueba ↔ Dinero Real)</h3>
-              <label>
-                Entorno de Ejecución
-                <select id="set-mode">
+            <form id="settings-form" action="./api/settings" method="POST" aria-labelledby="settings-form-heading" class="card form-stack">
+              <h3 id="settings-form-heading">1. Modo de Operación y Topes de Capital Piloto</h3>
+              <div class="field-group">
+                <label for="set-mode">Entorno de Ejecución</label>
+                <select id="set-mode" name="mode">
                   <option value="PAPER_PRO">PAPER_PRO — Producción en vivo con Dinero de Prueba (LONG + SHORT 1x)</option>
                   <option value="COPILOT">COPILOT — Solo señales tiempo real y Telegram</option>
                   <option value="TESTNET_SPOT">TESTNET_SPOT — Dinero de prueba oficial Binance Spot Testnet</option>
                   <option value="TESTNET_FUTURES">TESTNET_FUTURES — Dinero de prueba oficial Binance Futures Testnet</option>
                   <option value="LIVE_SPOT">LIVE_SPOT — Dinero REAL Binance Spot (Solo compras / Oro PAXG)</option>
-                  <option value="LIVE_FUTURES_1X">LIVE_FUTURES_1X — Dinero REAL Binance Futures 1x (LONG + SHORT)</option>
+                  <option value="LIVE_FUTURES_1X">LIVE_FUTURES_1X — Dinero REAL Binance Futures 1x ISOLATED (LONG + SHORT)</option>
                 </select>
-              </label>
-              <label class="checkbox-row">
-                <input type="checkbox" id="set-auto-paper" checked>
-                Ejecutar automáticamente las señales confluentes en PAPER_PRO (Tiempo Real)
-              </label>
-              <label class="checkbox-row">
-                <input type="checkbox" id="set-partial-tp1" checked>
-                Activar Cosecha Parcial TP1 (60% + Stop automático en Break-Even)
-              </label>
-              <div class="two-col-tight">
-                <label>Pérdida Máx. Diaria (%) <input type="number" id="set-max-daily" value="3.5" min="0.5" max="20" step="0.5"></label>
-                <label>Kill-Switch Drawdown (%) <input type="number" id="set-max-dd" value="10" min="2" max="40" step="1"></label>
               </div>
 
-              <h3>2. Llaves Binance (Solo Lectura + Trading · SIN RETIROS)</h3>
-              <p class="warning-box"><strong>SEGURIDAD:</strong> Al activar dinero real en Binance, <strong>JAMÁS habilites el permiso de Retiros (Withdrawals)</strong>. Todo se guarda únicamente en <code>data/secrets.json</code> local.</p>
-              <label>Binance API Key <span id="masked-key-hint" class="muted"></span> <input type="text" id="set-binance-key" placeholder="API Key Binance (Spot o Testnet)" autocomplete="off"></label>
-              <label>Binance API Secret <input type="password" id="set-binance-secret" placeholder="API Secret" autocomplete="off"></label>
+              <div class="checkbox-inline">
+                <input type="checkbox" id="set-auto-paper" name="autoPaperExecute" checked>
+                <label for="set-auto-paper">Ejecutar automáticamente las señales confluentes v5 en Tiempo Real</label>
+              </div>
+              <div class="checkbox-inline">
+                <input type="checkbox" id="set-partial-tp1" name="enablePartialTp1" checked>
+                <label for="set-partial-tp1">Activar Cosecha Parcial TP1 (45% en 1.35R + Runner 55% Chandelier ATR)</label>
+              </div>
+              <div class="checkbox-inline">
+                <input type="checkbox" id="set-hard-stop" name="enableExchangeHardStop" checked>
+                <label for="set-hard-stop">Colocar Stop-Loss Nativo en servidores de Binance (protege si cae tu internet)</label>
+              </div>
+
+              <fieldset class="fieldset-box">
+                <legend>Topes de Seguridad para Dinero Real (Capital Piloto)</legend>
+                <div class="two-col-tight">
+                  <div class="field-group">
+                    <label for="set-pilot-cap">Tope Capital Piloto (COP)</label>
+                    <input type="number" id="set-pilot-cap" name="pilotCapitalCapCop" value="150000" min="40000" step="10000" required>
+                  </div>
+                  <div class="field-group">
+                    <label for="set-max-order">Máximo por Orden (COP)</label>
+                    <input type="number" id="set-max-order" name="maxOrderCop" value="75000" min="25000" step="5000" required>
+                  </div>
+                </div>
+                <div class="two-col-tight">
+                  <div class="field-group">
+                    <label for="set-max-daily">Pérdida Máx. Diaria (%)</label>
+                    <input type="number" id="set-max-daily" name="maxDailyLossPct" value="3.5" min="0.5" max="20" step="0.5" required>
+                  </div>
+                  <div class="field-group">
+                    <label for="set-max-dd">Kill-Switch Drawdown (%)</label>
+                    <input type="number" id="set-max-dd" name="maxDrawdownPct" value="8" min="2" max="40" step="1" required>
+                  </div>
+                </div>
+              </fieldset>
+
+              <h3>2. Llaves Binance (Solo Lectura + Trading · JAMÁS RETIROS)</h3>
+              <p class="warning-box"><strong>ESCUDO ANTI-ROBO ACTIVO:</strong> El conector verifica automáticamente tu llave y <strong>rechaza operar con dinero real si detecta el permiso de Retiros (Withdrawals) habilitado</strong>. Tus llaves se guardan solo en <code>data/secrets.json</code>.</p>
+              <div class="field-group">
+                <label for="set-binance-key">Binance API Key <span id="masked-key-hint" class="muted"></span></label>
+                <input type="text" id="set-binance-key" name="binanceApiKey" placeholder="Pega tu API Key de Binance" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
+              </div>
+              <div class="field-group">
+                <label for="set-binance-secret">Binance API Secret</label>
+                <input type="password" id="set-binance-secret" name="binanceApiSecret" placeholder="Pega tu API Secret" autocomplete="off">
+              </div>
 
               <h3>3. Google Gemini 3.8 Flash + Alertas Telegram Gratis</h3>
-              <label>Gemini API Key (opcional — activa <code>gemini-3.8-flash</code>) <span id="gemini-hint" class="muted"></span> <input type="password" id="set-gemini-key" placeholder="AIza..." autocomplete="off"></label>
+              <div class="field-group">
+                <label for="set-gemini-key">Gemini API Key (opcional — activa <code>gemini-3.8-flash</code>) <span id="gemini-hint" class="muted"></span></label>
+                <input type="password" id="set-gemini-key" name="geminiApiKey" placeholder="AIza..." autocomplete="off">
+              </div>
               <div class="two-col-tight">
-                <label>Telegram Bot Token <input type="password" id="set-tg-token" placeholder="123456:ABC..." autocomplete="off"></label>
-                <label>Telegram Chat ID <input type="text" id="set-tg-chat" placeholder="Ej: 987654321" autocomplete="off"></label>
+                <div class="field-group">
+                  <label for="set-tg-token">Telegram Bot Token</label>
+                  <input type="password" id="set-tg-token" name="telegramBotToken" placeholder="123456:ABC..." autocomplete="off">
+                </div>
+                <div class="field-group">
+                  <label for="set-tg-chat">Telegram Chat ID</label>
+                  <input type="text" id="set-tg-chat" name="telegramChatId" placeholder="Ej: 987654321" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
+                </div>
               </div>
 
               <div class="inline-actions">
-                <button type="submit" class="btn btn-primary">Guardar en Producción</button>
-                <button type="button" id="btn-verify-binance" class="btn btn-ghost">Probar Binance</button>
+                <button type="submit" class="btn btn-primary">1. Guardar Llaves y Topes</button>
+                <button type="button" id="btn-run-preflight" class="btn btn-ghost">2. Diagnóstico Pre-Vuelo ($0)</button>
+                <button type="button" id="btn-open-live-pilot" class="btn btn-ok">3. Activar Capital Piloto Real…</button>
                 <button type="button" id="btn-test-tg" class="btn btn-ghost">Probar Telegram</button>
               </div>
-              <p id="settings-feedback" class="muted" aria-live="polite"></p>
+              <p id="settings-feedback" class="muted" role="status" aria-live="polite"></p>
             </form>
 
-            <article class="card">
-              <h3>Arquitectura Lista para 24/7 (Local + Nube)</h3>
+            <article class="card form-stack">
+              <h3>Guía Paso a Paso para Conectar Dinero Real en Binance Colombia</h3>
               <ol class="roadmap-list">
-                <li><strong>Tiempo Real Sub-Segundo:</strong> WebSocket directo a <code>wss://stream.binance.com:9443</code> recibe cada tick Bid/Ask y vela 5m/15m/30m/1h y vigila TP1/Break-Even/SL en milisegundos.</li>
-                <li><strong>Dinero de Prueba en Producción:</strong> Ya está operando en <code>PAPER_PRO</code> con precios reales y comisiones descontadas. También puedes conectar <code>TESTNET_SPOT</code> o <code>TESTNET_FUTURES</code>.</li>
-                <li><strong>Activación con Dinero Real:</strong> Ingresa tus llaves de Binance sin permiso de retiro, pulsa <em>Probar Binance</em>, elige <code>LIVE_SPOT</code> o <code>LIVE_FUTURES_1X</code> (techo duro 1x-2x) y guarda.</li>
-                <li><strong>Despliegue Permanente:</strong> Incluye <code>Dockerfile</code>, <code>docker-compose.yml</code>, <code>render.yaml</code>, <code>railway.json</code> y <code>scripts/start-production.ps1</code> (supervisor + túnel HTTPS).</li>
+                <li><strong>Prepara USDT + un poco de BNB en Binance:</strong> Ten al menos <code>$15–$45 USDT</code> (≈ <code>$52.000–$155.000 COP</code>) en tu billetera Spot (o Futures si usarás <code>1x</code>) y opcionalmente <code>~$2 USDT</code> en <code>BNB</code> para pagar <code>0.075%</code> de comisión en vez de <code>0.10%</code>.</li>
+                <li><strong>Crea tu API Key Segura en Binance:</strong> Entra a Binance → <em>Perfil → Gestión de API (API Management) → Crear API (Generada por el sistema)</em>. Marca <strong>únicamente</strong> <code>Habilitar Lectura</code> y <code>Habilitar Spot y Margin Trading</code> (o <code>Futuros</code>). <strong>NUNCA marques Habilitar Retiros (Enable Withdrawals)</strong>.</li>
+                <li><strong>Guarda y Corre el Diagnóstico Pre-Vuelo ($0 gastados):</strong> Pega tus llaves a la izquierda, pulsa <em>1. Guardar Llaves y Topes</em> y luego <em>2. Diagnóstico Pre-Vuelo ($0)</em>. El sistema sincronizará el reloj, verificará que Retiros esté apagado, leerá tu saldo USDT real y enviará una orden de simulacro oficial (<code>/api/v3/order/test</code>) a Binance sin gastar un centavo.</li>
+                <li><strong>Activa con Tope de Capital Piloto:</strong> Pulsa <em>3. Activar Capital Piloto Real…</em>. Aunque tengas más dinero en Binance, el motor <strong>solo operará hasta el Tope de Capital Piloto</strong> que autorices, sin martingala, a <code>1x</code> y colocando <strong>Stop-Loss nativo en los servidores de Binance</strong> en cada entrada.</li>
               </ol>
+
+              <div id="preflight-results-box" hidden>
+                <h4 id="preflight-table-caption" class="section-sub">Resultado del Diagnóstico Pre-Vuelo en Vivo contra Binance</h4>
+                <p id="preflight-summary-badge" class="muted" role="status" aria-live="polite"></p>
+                <div tabindex="0" role="region" aria-labelledby="preflight-table-caption" class="table-wrapper">
+                  <table class="labeled-responsive-table preflight-table">
+                    <caption class="sr-only">Verificación Pre-Vuelo de 6 puntos para operar en Binance</caption>
+                    <thead>
+                      <tr>
+                        <th>Verificación</th>
+                        <th>Detalle en Vivo</th>
+                        <th>Estado</th>
+                      </tr>
+                    </thead>
+                    <tbody id="preflight-tbody"></tbody>
+                  </table>
+                </div>
+              </div>
             </article>
           </div>
         </div>
@@ -572,10 +631,48 @@
     <h1 id="pin-title">Desbloquear Control Remoto (PIN de Producción)</h1>
     <p>Cuando accedes desde el celular por la URL pública HTTPS, las órdenes y ajustes requieren tu PIN de 8 caracteres.</p>
     <form method="dialog" class="form-stack">
-      <label>PIN de Producción <input type="password" id="pin-input" placeholder="Ej: A7K9P2QX" autocomplete="off" autofocus required></label>
+      <div class="field-group">
+        <label for="pin-input">PIN de Producción</label>
+        <input type="password" id="pin-input" name="pin" placeholder="Ej: A7K9P2QX" autocomplete="off" autofocus required>
+      </div>
       <div class="dialog-actions">
         <button type="submit" value="cancel" class="btn btn-ghost">Cancelar</button>
         <button type="submit" value="confirm" class="btn btn-primary">Autorizar Sesión</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="live-pilot-dialog" aria-labelledby="live-pilot-title" closedby="closerequest">
+    <h1 id="live-pilot-title">Activar Ejecución con Capital Piloto Real en Binance</h1>
+    <p>El trading algorítmico opera sobre probabilidades estadísticas (no apuestas garantizadas). Esta activación sincronizará tu saldo real en Binance respetando estrictamente tu Tope de Capital Piloto, apalancamiento máximo <code>1x</code>, cero martingala y Stop-Loss nativo en los servidores de Binance.</p>
+    <form id="live-pilot-form" method="dialog" class="form-stack">
+      <div class="field-group">
+        <label for="pilot-mode-select">Mercado Binance a Conectar</label>
+        <select id="pilot-mode-select" name="pilotMode">
+          <option value="LIVE_SPOT">LIVE_SPOT — Dinero Real Binance Spot (Recomendado: Solo Compras 1x sin liquidación)</option>
+          <option value="LIVE_FUTURES_1X">LIVE_FUTURES_1X — Dinero Real Binance Futures 1x ISOLATED (LONG + SHORT)</option>
+          <option value="TESTNET_SPOT">TESTNET_SPOT — Ensayo Oficial con Llaves Binance Spot Testnet</option>
+          <option value="TESTNET_FUTURES">TESTNET_FUTURES — Ensayo Oficial con Llaves Binance Futures Testnet</option>
+        </select>
+      </div>
+      <div class="two-col-tight">
+        <div class="field-group">
+          <label for="pilot-cap-input">Tope Máximo Capital Piloto (COP)</label>
+          <input type="number" id="pilot-cap-input" name="pilotCapitalCop" value="150000" min="40000" step="10000" required>
+        </div>
+        <div class="field-group">
+          <label for="pilot-order-input">Tope Máximo por Orden (COP)</label>
+          <input type="number" id="pilot-order-input" name="maxOrderCop" value="75000" min="25000" step="5000" required>
+        </div>
+      </div>
+      <div class="checkbox-inline">
+        <input type="checkbox" id="pilot-risk-ack" name="confirmRisk">
+        <label for="pilot-risk-ack">Entiendo que ninguna estrategia gana el 100% de las veces, verifiqué que mi API Key NO tiene permiso de retiros y autorizo operar únicamente hasta este Tope de Capital Piloto.</label>
+      </div>
+      <p id="pilot-dialog-error" class="text-danger" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" id="btn-pilot-cancel" class="btn btn-ghost" autofocus>Cancelar</button>
+        <button type="submit" value="activate" class="btn btn-ok">Sincronizar Saldo y Activar</button>
       </div>
     </form>
   </dialog>

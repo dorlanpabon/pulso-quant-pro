@@ -234,7 +234,15 @@ export function evaluateMultiTimeframeMatrix({
     }
 
     const bundle = computeIndicatorBundle(candles);
-    const lastIdx = candles.length - 1;
+    const rawLastIdx = candles.length - 1;
+    // Disciplina institucional de vela cerrada: si la última vela aún está en formación en vivo (closeTime > Date.now()),
+    // evaluar el gatillo sobre la última vela 100% cerrada para eliminar entradas falsas por mechas intra-vela.
+    const nowMs = Date.now();
+    const isFormingLiveBar =
+      rawLastIdx >= 65 &&
+      typeof candles[rawLastIdx].closeTime === 'number' &&
+      candles[rawLastIdx].closeTime > nowMs + 1500;
+    const lastIdx = isFormingLiveBar ? rawLastIdx - 1 : rawLastIdx;
     const barTs = candles[lastIdx].closeTime ?? candles[lastIdx].openTime;
     const htfForThisTf = tf === '1h' ? null : htf1hCandles;
     const htfBias = tf === '1h' || !htf1hBundle ? 'NEUTRAL' : getHigherTimeframeBias(htf1hCandles, htf1hBundle, barTs);
@@ -394,19 +402,34 @@ export function evaluateMultiTimeframeMatrix({
   let levels;
   if (bestCertification.certified && bestCertification.activeSignal) {
     const s = bestCertification.activeSignal;
-    masterAction = s.action === 'SELL_SHORT' ? 'SELL' : 'BUY';
-    direction = s.action === 'SELL_SHORT' ? 'SHORT' : 'LONG';
-    signalLabel =
-      direction === 'LONG'
-        ? `COMPRA SNIPER ${bestCertification.historicalWinRatePct}% WR`
-        : `VENTA SNIPER ${bestCertification.historicalWinRatePct}% WR`;
-    const rt = 2 * feeRate + 2 * slippageRate;
-    levels = {
-      tp1: s.tp1,
-      tp2: s.tp2,
-      stopLoss: s.stopLoss,
-      breakEvenLockPrice: round6(direction === 'SHORT' ? refPrice * (1 - rt - 0.0005) : refPrice * (1 + rt + 0.0005))
-    };
+    const candDir = s.action === 'SELL_SHORT' ? 'SHORT' : 'LONG';
+    const sigRisk = Math.max(1e-8, Math.abs((s.entryPrice || refPrice) - s.stopLoss));
+    const lateChase =
+      candDir === 'LONG'
+        ? refPrice > (s.entryPrice || refPrice) + 0.35 * sigRisk || refPrice <= s.stopLoss
+        : refPrice < (s.entryPrice || refPrice) - 0.35 * sigRisk || refPrice >= s.stopLoss;
+
+    if (lateChase) {
+      antiChaseBlocked = true;
+      masterAction = 'HOLD';
+      direction = 'FLAT';
+      signalLabel = 'ESPERANDO ENTRADA LIMPIA (ANTI-PERSECUCIÓN)';
+      levels = buildTradeLevels({ direction: candDir, entryPrice: refPrice, atr: refAtr, feeRate, slippageRate });
+    } else {
+      masterAction = candDir === 'SHORT' ? 'SELL' : 'BUY';
+      direction = candDir;
+      signalLabel =
+        direction === 'LONG'
+          ? `COMPRA ASIMÉTRICA ${bestCertification.historicalWinRatePct}% WR`
+          : `VENTA ASIMÉTRICA ${bestCertification.historicalWinRatePct}% WR`;
+      const rt = 2 * feeRate + 2 * slippageRate;
+      levels = {
+        tp1: s.tp1,
+        tp2: s.tp2,
+        stopLoss: s.stopLoss,
+        breakEvenLockPrice: round6(direction === 'SHORT' ? refPrice * (1 - rt - 0.0005) : refPrice * (1 + rt + 0.0005))
+      };
+    }
   } else {
     // Filtro Anti-Persecución sobre señal MTF general
     const execLast = execBundle ? execBundle.closes.length - 1 : -1;

@@ -315,6 +315,15 @@ function renderDashboard() {
   document.getElementById('set-mode').value = d.settings.mode;
   document.getElementById('set-auto-paper').checked = Boolean(d.settings.autoPaperExecute);
   document.getElementById('set-partial-tp1').checked = Boolean(d.settings.enablePartialTp1);
+  if (document.getElementById('set-hard-stop')) {
+    document.getElementById('set-hard-stop').checked = d.settings.enableExchangeHardStop !== false;
+  }
+  if (document.getElementById('set-pilot-cap') && d.settings.pilotCapitalCapCop) {
+    document.getElementById('set-pilot-cap').value = d.settings.pilotCapitalCapCop;
+  }
+  if (document.getElementById('set-max-order') && d.settings.maxOrderCop) {
+    document.getElementById('set-max-order').value = d.settings.maxOrderCop;
+  }
   document.getElementById('set-max-daily').value = d.settings.riskGuards.maxDailyLossPct;
   document.getElementById('set-max-dd').value = d.settings.riskGuards.maxDrawdownPct;
   document.getElementById('masked-key-hint').textContent = d.settings.hasBinanceKeys
@@ -1018,6 +1027,9 @@ async function boot() {
           mode: document.getElementById('set-mode').value,
           autoPaperExecute: document.getElementById('set-auto-paper').checked,
           enablePartialTp1: document.getElementById('set-partial-tp1').checked,
+          enableExchangeHardStop: document.getElementById('set-hard-stop')?.checked ?? true,
+          pilotCapitalCapCop: Number(document.getElementById('set-pilot-cap')?.value) || 150000,
+          maxOrderCop: Number(document.getElementById('set-max-order')?.value) || 75000,
           riskGuards: {
             maxDailyLossPct: Number(document.getElementById('set-max-daily').value),
             maxDrawdownPct: Number(document.getElementById('set-max-dd').value)
@@ -1042,17 +1054,152 @@ async function boot() {
     }
   });
 
-  document.getElementById('btn-verify-binance').addEventListener('click', async () => {
+  document.getElementById('btn-run-preflight').addEventListener('click', async () => {
+    const btn = document.getElementById('btn-run-preflight');
     const fb = document.getElementById('settings-feedback');
+    const box = document.getElementById('preflight-results-box');
+    const badge = document.getElementById('preflight-summary-badge');
+    const tbody = document.getElementById('preflight-tbody');
+    btn.disabled = true;
+    btn.textContent = 'Probando Binance...';
     try {
-      const mode = document.getElementById('set-mode').value;
-      const useTestnet = !mode.startsWith('LIVE');
-      const marketType = mode.includes('FUTURES') ? 'FUTURES' : 'SPOT';
-      const res = await api('/api/binance/verify', { method: 'POST', body: JSON.stringify({ useTestnet, marketType }) });
-      fb.textContent = `Conectado a ${res.environment} · Trading: ${res.canTrade ? 'Habilitado' : 'No'} · Balances: ${res.balances.length}`;
-      showToast('Conexión Binance verificada.');
+      // Si el usuario escribió llaves en el formulario pero aún no pulsó Guardar, guardarlas primero
+      const typedKey = document.getElementById('set-binance-key').value.trim();
+      const typedSecret = document.getElementById('set-binance-secret').value.trim();
+      if (typedKey && typedSecret) {
+        await api('/api/settings', {
+          method: 'POST',
+          body: JSON.stringify({
+            binanceApiKey: typedKey,
+            binanceApiSecret: typedSecret,
+            pilotCapitalCapCop: Number(document.getElementById('set-pilot-cap').value) || 150000,
+            maxOrderCop: Number(document.getElementById('set-max-order').value) || 75000
+          })
+        });
+        document.getElementById('set-binance-secret').value = '';
+      }
+
+      const selectedMode = document.getElementById('set-mode').value;
+      const useTestnet = selectedMode.startsWith('TESTNET');
+      const marketType = selectedMode.includes('FUTURES') ? 'FUTURES' : 'SPOT';
+      const pilotCapitalCop = Number(document.getElementById('set-pilot-cap').value) || 150000;
+
+      const res = await api('/api/binance/preflight', {
+        method: 'POST',
+        body: JSON.stringify({ useTestnet, marketType, pilotCapitalCop, testSymbol: 'SOLUSDT' })
+      });
+
+      box.hidden = false;
+      badge.textContent = res.allCriticalPassed
+        ? `PRE-VUELO APROBADO EN ${res.environment}: Saldo libre $${res.usdtFree} USDT · Operará máx $${res.effectiveDeployableUsdt} USDT.`
+        : `PRE-VUELO CON OBSERVACIONES EN ${res.environment}: Revisa los puntos marcados antes de activar dinero real.`;
+      badge.className = res.allCriticalPassed ? 'text-ok' : 'text-warn';
+
+      tbody.innerHTML = (res.checks || [])
+        .map((c) => {
+          const cls = c.passed ? (c.warningOnly ? 'tag-warn' : 'tag-ok') : 'tag-danger';
+          const lbl = c.passed ? (c.warningOnly ? 'AVISO' : 'OK ✓') : 'CORREGIR';
+          return `
+            <tr>
+              <th>${escapeHtml(c.name)}</th>
+              <td>${escapeHtml(c.detail)}</td>
+              <td><span class="tag ${cls}">${lbl}</span></td>
+            </tr>
+          `;
+        })
+        .join('');
+
+      fb.textContent = badge.textContent;
+      showToast(res.allCriticalPassed ? 'Diagnóstico Pre-Vuelo Binance aprobado.' : 'Revisa el detalle del Diagnóstico Pre-Vuelo.');
     } catch (err) {
-      fb.textContent = `Binance: ${err.message}`;
+      fb.textContent = `Pre-Vuelo Binance: ${err.message}`;
+      showToast(err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '2. Diagnóstico Pre-Vuelo ($0)';
+    }
+  });
+
+  const livePilotDialog = document.getElementById('live-pilot-dialog');
+  const livePilotForm = document.getElementById('live-pilot-form');
+  const pilotAck = document.getElementById('pilot-risk-ack');
+  const pilotErr = document.getElementById('pilot-dialog-error');
+
+  pilotAck.addEventListener('input', () => {
+    pilotAck.setCustomValidity('');
+    pilotAck.removeAttribute('aria-invalid');
+    pilotErr.hidden = true;
+  });
+
+  document.getElementById('btn-open-live-pilot').addEventListener('click', () => {
+    document.getElementById('pilot-cap-input').value = document.getElementById('set-pilot-cap').value || 150000;
+    document.getElementById('pilot-order-input').value = document.getElementById('set-max-order').value || 75000;
+    const curMode = document.getElementById('set-mode').value;
+    if (['LIVE_SPOT', 'LIVE_FUTURES_1X', 'TESTNET_SPOT', 'TESTNET_FUTURES'].includes(curMode)) {
+      document.getElementById('pilot-mode-select').value = curMode;
+    }
+    pilotAck.checked = false;
+    pilotErr.hidden = true;
+    livePilotDialog.showModal();
+  });
+
+  document.getElementById('btn-pilot-cancel').addEventListener('click', () => {
+    livePilotDialog.returnValue = 'cancel';
+    livePilotDialog.close();
+  });
+
+  livePilotDialog.addEventListener('close', () => {
+    livePilotDialog.returnValue = '';
+  });
+
+  livePilotForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const mode = document.getElementById('pilot-mode-select').value;
+    const isReal = mode.startsWith('LIVE_');
+    if (isReal && !pilotAck.checked) {
+      pilotAck.setCustomValidity('Marca la casilla de confirmación de riesgo y Tope de Capital Piloto.');
+      pilotAck.setAttribute('aria-invalid', 'true');
+      pilotErr.textContent = 'Debes marcar la casilla de confirmación de riesgo antes de activar dinero real.';
+      pilotErr.hidden = false;
+      pilotAck.focus();
+      return;
+    }
+
+    const submitBtn = livePilotForm.querySelector('button[type="submit"]');
+    submitBtn.disabled = true;
+    pilotErr.hidden = true;
+    try {
+      const typedKey = document.getElementById('set-binance-key').value.trim();
+      const typedSecret = document.getElementById('set-binance-secret').value.trim();
+      if (typedKey && typedSecret) {
+        await api('/api/settings', {
+          method: 'POST',
+          body: JSON.stringify({ binanceApiKey: typedKey, binanceApiSecret: typedSecret })
+        });
+        document.getElementById('set-binance-secret').value = '';
+      }
+
+      const res = await api('/api/binance/activate-live-pilot', {
+        method: 'POST',
+        body: JSON.stringify({
+          mode,
+          pilotCapitalCop: Number(document.getElementById('pilot-cap-input').value) || 150000,
+          maxOrderCop: Number(document.getElementById('pilot-order-input').value) || 75000,
+          confirmRiskAcknowledgement: pilotAck.checked
+        })
+      });
+
+      state.dashboard = res.dashboard;
+      renderDashboard();
+      livePilotDialog.close();
+      showToast(
+        `${res.activatedMode} activo: $${res.deployableUsdt} USDT (${fmtCop(res.deployableCop)}) sincronizados con Stop-Loss nativo en Binance.`
+      );
+    } catch (err) {
+      pilotErr.textContent = err.message;
+      pilotErr.hidden = false;
+    } finally {
+      submitBtn.disabled = false;
     }
   });
 

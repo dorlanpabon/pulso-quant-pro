@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { calculateRoundTrip, buildFeeComparisonTable, normalizeOrderQuantity } from '../src/fees.js';
+import { calculateRoundTrip, buildFeeComparisonTable, normalizeOrderQuantity, normalizeOrderPrice } from '../src/fees.js';
 import {
   ema,
   rsi,
@@ -67,6 +67,9 @@ test('fees: BNB 0.075% ahorra frente a Estándar 0.10% y valida MIN_NOTIONAL $5 
   const okLot = normalizeOrderQuantity({ rawQty: 0.0004567, price: 45000, stepSize: 0.00001, minQty: 0.00001, minNotional: 5 });
   assert.equal(okLot.valid, true);
   assert.equal(okLot.quantity, 0.00045);
+  assert.equal(okLot.quantityStr, '0.00045');
+  const normPrice = normalizeOrderPrice({ rawPrice: 46534.5289, tickSize: 0.01, roundDirection: 'down' });
+  assert.equal(normPrice.priceStr, '46534.52');
   assert.equal(buildFeeComparisonTable({ capitalCop: 150000, usdtCopRate: 3520 }).length, 9);
 });
 

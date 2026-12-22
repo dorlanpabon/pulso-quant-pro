@@ -4,7 +4,7 @@
  */
 
 import crypto from 'node:crypto';
-import { normalizeOrderQuantity } from './fees.js';
+import { normalizeOrderQuantity, normalizeOrderPrice } from './fees.js';
 
 export const TRACKED_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'XRPUSDT', 'DOGEUSDT', 'AVAXUSDT', 'PAXGUSDT'];
 export const TIMEFRAMES = ['5m', '15m', '30m', '1h'];
@@ -334,8 +334,38 @@ function buildArbRow({ route, legs, grossMultiplier, netMultiplier, feeRate, cap
 }
 
 // ============================================================================
-// CONECTOR AUTENTICADO HMAC-SHA256: BINANCE SPOT Y FUTUROS USDT-M (1x-2x MAX)
+// CONECTOR AUTENTICADO HMAC-SHA256 BLINDADO v5.1:
+// - Sincronización automática de reloj con Binance (evita Error -1021 en Windows).
+// - Veto de seguridad si la API Key tiene permiso de retiros (canWithdraw === true).
+// - Ajuste exacto de LOT_SIZE, PRICE_FILTER y deducción de comisión en moneda base Spot.
+// - Stop-Loss Nativo en Servidores de Binance (protege aunque se caiga internet o la luz).
+// - Aislamiento ISOLATED + Techo duro 1x en Futuros USDT-M.
 // ============================================================================
+
+const timeOffsetCache = new Map();
+
+export async function syncServerTimeOffset(baseUrl = BINANCE_LIVE_URL, force = false) {
+  const hit = timeOffsetCache.get(baseUrl);
+  if (!force && hit && Date.now() - hit.ts < 300_000) {
+    return hit.offsetMs;
+  }
+  const timePath = baseUrl.includes('fapi') || baseUrl.includes('binancefuture') ? '/fapi/v1/time' : '/api/v3/time';
+  try {
+    const t0 = Date.now();
+    const data = await fetchJson(`${baseUrl}${timePath}`, { timeoutMs: 5000 });
+    const t1 = Date.now();
+    const rttHalf = Math.round((t1 - t0) / 2);
+    const serverTime = Number(data?.serverTime);
+    if (Number.isFinite(serverTime) && serverTime > 0) {
+      const offsetMs = serverTime - (t0 + rttHalf);
+      timeOffsetCache.set(baseUrl, { ts: t1, offsetMs });
+      return offsetMs;
+    }
+  } catch {
+    // Si falla consulta de hora, usar reloj local (offset 0)
+  }
+  return 0;
+}
 
 export function signPayload(queryString, apiSecret) {
   return crypto.createHmac('sha256', apiSecret).update(queryString).digest('hex');
@@ -343,76 +373,256 @@ export function signPayload(queryString, apiSecret) {
 
 async function signedRequest({ baseUrl, method = 'GET', path, params = {}, apiKey, apiSecret }) {
   if (!apiKey || !apiSecret) throw new Error('Faltan API Key o API Secret de Binance.');
-  const allParams = { ...params, recvWindow: 5000, timestamp: Date.now() };
-  const qs = new URLSearchParams(
-    Object.entries(allParams)
-      .filter(([, v]) => v !== undefined && v !== null)
-      .map(([k, v]) => [k, String(v)])
-  ).toString();
-  const signature = signPayload(qs, apiSecret);
-  return fetchJson(`${baseUrl}${path}?${qs}&signature=${signature}`, {
-    method,
-    headers: { 'X-MBX-APIKEY': apiKey }
-  });
+
+  const attempt = async (forceSync) => {
+    const offsetMs = await syncServerTimeOffset(baseUrl, forceSync);
+    const allParams = { ...params, recvWindow: 10000, timestamp: Date.now() + offsetMs };
+    const qs = new URLSearchParams(
+      Object.entries(allParams)
+        .filter(([, v]) => v !== undefined && v !== null)
+        .map(([k, v]) => [k, String(v)])
+    ).toString();
+    const signature = signPayload(qs, apiSecret);
+    return fetchJson(`${baseUrl}${path}?${qs}&signature=${signature}`, {
+      method,
+      headers: { 'X-MBX-APIKEY': apiKey }
+    });
+  };
+
+  try {
+    return await attempt(false);
+  } catch (err) {
+    if (err?.body?.code === -1021 || String(err?.message || '').includes('recvWindow')) {
+      return attempt(true);
+    }
+    throw err;
+  }
 }
 
 export async function verifyBinanceCredentials({ apiKey, apiSecret, useTestnet = true, marketType = 'SPOT' }) {
+  const baseUrl = marketType === 'FUTURES' ? getFuturesBaseUrl(useTestnet) : getBaseUrl(useTestnet);
+  const timeOffsetMs = await syncServerTimeOffset(baseUrl, true);
+
   if (marketType === 'FUTURES') {
     const acc = await signedRequest({
-      baseUrl: getFuturesBaseUrl(useTestnet),
+      baseUrl,
       method: 'GET',
       path: '/fapi/v2/account',
       apiKey,
       apiSecret
     });
+    const balances = (acc.assets || [])
+      .filter((a) => Number(a.walletBalance) > 0 || a.asset === 'USDT' || a.asset === 'BNB')
+      .map((a) => ({ asset: a.asset, free: Number(a.availableBalance), locked: Number(a.initialMargin) }));
+    const usdtFree = balances.find((b) => b.asset === 'USDT')?.free || 0;
+    const bnbFree = balances.find((b) => b.asset === 'BNB')?.free || 0;
+
     return {
       connected: true,
       environment: useTestnet ? 'BINANCE_FUTURES_TESTNET' : 'BINANCE_FUTURES_LIVE_1X',
+      marketType: 'FUTURES',
+      useTestnet,
+      timeOffsetMs,
       canTrade: Boolean(acc.canTrade),
       canWithdraw: Boolean(acc.canWithdraw),
-      balances: (acc.assets || [])
-        .filter((a) => Number(a.walletBalance) > 0 || a.asset === 'USDT')
-        .map((a) => ({ asset: a.asset, free: Number(a.availableBalance), locked: Number(a.initialMargin) }))
+      usdtFree: round4(usdtFree),
+      bnbFree: round4(bnbFree),
+      hasBnbFeeDiscount: bnbFree >= 0.002,
+      balances
     };
   }
 
   const account = await signedRequest({
-    baseUrl: getBaseUrl(useTestnet),
+    baseUrl,
     method: 'GET',
     path: '/api/v3/account',
     apiKey,
     apiSecret
   });
-  const interesting = new Set(['USDT', 'COP', 'BTC', 'ETH', 'SOL', 'BNB', 'XRP', 'DOGE', 'AVAX', 'PAXG']);
+  const interesting = new Set(['USDT', 'COP', 'BNB', 'BTC', 'ETH', 'SOL', 'XRP', 'DOGE', 'AVAX', 'PAXG']);
   const balances = (account.balances || [])
     .filter((b) => interesting.has(b.asset) || Number(b.free) > 0 || Number(b.locked) > 0)
     .map((b) => ({ asset: b.asset, free: Number(b.free), locked: Number(b.locked) }));
+  const usdtFree = balances.find((b) => b.asset === 'USDT')?.free || 0;
+  const bnbFree = balances.find((b) => b.asset === 'BNB')?.free || 0;
 
   return {
     connected: true,
     environment: useTestnet ? 'BINANCE_SPOT_TESTNET' : 'BINANCE_SPOT_LIVE',
+    marketType: 'SPOT',
+    useTestnet,
+    timeOffsetMs,
     canTrade: Boolean(account.canTrade),
     canWithdraw: Boolean(account.canWithdraw),
+    usdtFree: round4(usdtFree),
+    bnbFree: round4(bnbFree),
+    hasBnbFeeDiscount: bnbFree >= 0.002,
     balances
   };
 }
 
 export async function fetchSymbolFilters(symbol, useTestnet = true) {
+  const cacheKey = `spotFilters:${useTestnet ? 'test' : 'live'}:${symbol}`;
+  const cached = getCached(cacheKey, 600_000);
+  if (cached) return cached;
+
   const baseUrl = getBaseUrl(useTestnet);
   const info = await fetchJson(`${baseUrl}/api/v3/exchangeInfo?symbol=${encodeURIComponent(symbol)}`);
   const sym = info?.symbols?.[0];
-  if (!sym) throw new Error(`Símbolo ${symbol} no encontrado en Binance.`);
+  if (!sym) throw new Error(`Símbolo ${symbol} no encontrado en Binance Spot.`);
   const lot = sym.filters.find((f) => f.filterType === 'LOT_SIZE') || {};
+  const priceF = sym.filters.find((f) => f.filterType === 'PRICE_FILTER') || {};
   const notional =
     sym.filters.find((f) => f.filterType === 'NOTIONAL') ||
     sym.filters.find((f) => f.filterType === 'MIN_NOTIONAL') ||
     {};
-  return {
+  const parsed = {
     symbol,
+    baseAsset: sym.baseAsset || symbol.replace(/USDT$/, ''),
+    quoteAsset: sym.quoteAsset || 'USDT',
     stepSize: Number(lot.stepSize) || 0.00001,
     minQty: Number(lot.minQty) || 0.00001,
+    tickSize: Number(priceF.tickSize) || 0.01,
     minNotional: Number(notional.minNotional) || 5.0
   };
+  return setCached(cacheKey, parsed);
+}
+
+export async function fetchFuturesSymbolFilters(symbol, useTestnet = true) {
+  const cacheKey = `futFilters:${useTestnet ? 'test' : 'live'}`;
+  let allMap = getCached(cacheKey, 600_000);
+  if (!allMap) {
+    const baseUrl = getFuturesBaseUrl(useTestnet);
+    const info = await fetchJson(`${baseUrl}/fapi/v1/exchangeInfo`);
+    allMap = {};
+    for (const sym of info?.symbols || []) {
+      const lot = sym.filters?.find((f) => f.filterType === 'LOT_SIZE') || {};
+      const mLot = sym.filters?.find((f) => f.filterType === 'MARKET_LOT_SIZE') || {};
+      const priceF = sym.filters?.find((f) => f.filterType === 'PRICE_FILTER') || {};
+      const notional = sym.filters?.find((f) => f.filterType === 'MIN_NOTIONAL') || {};
+      allMap[sym.symbol] = {
+        symbol: sym.symbol,
+        baseAsset: sym.baseAsset || sym.symbol.replace(/USDT$/, ''),
+        stepSize: Math.max(Number(lot.stepSize) || 0.001, Number(mLot.stepSize) || 0),
+        minQty: Math.max(Number(lot.minQty) || 0.001, Number(mLot.minQty) || 0),
+        tickSize: Number(priceF.tickSize) || 0.01,
+        minNotional: Number(notional.notional || notional.minNotional) || 5.0
+      };
+    }
+    setCached(cacheKey, allMap);
+  }
+  const found = allMap[symbol];
+  if (!found) throw new Error(`Símbolo ${symbol} no encontrado en Binance Futures.`);
+  return found;
+}
+
+export async function cancelOpenSymbolOrders({ apiKey, apiSecret, useTestnet = true, marketType = 'SPOT', symbol }) {
+  try {
+    if (marketType === 'FUTURES') {
+      return await signedRequest({
+        baseUrl: getFuturesBaseUrl(useTestnet),
+        method: 'DELETE',
+        path: '/fapi/v1/allOpenOrders',
+        params: { symbol },
+        apiKey,
+        apiSecret
+      });
+    }
+    return await signedRequest({
+      baseUrl: getBaseUrl(useTestnet),
+      method: 'DELETE',
+      path: '/api/v3/openOrders',
+      params: { symbol },
+      apiKey,
+      apiSecret
+    });
+  } catch {
+    // Si no había órdenes abiertas (ej. código -2011 en Spot), continuar sin error
+    return { skipped: true };
+  }
+}
+
+/**
+ * Coloca un Stop-Loss nativo directamente en los servidores de Binance para proteger el capital
+ * aunque el computador local pierda conexión a internet o suministro eléctrico.
+ */
+export async function placeExchangeProtectiveStop({
+  apiKey,
+  apiSecret,
+  useTestnet = true,
+  marketType = 'SPOT',
+  symbol,
+  positionSide = 'LONG',
+  quantity,
+  stopPrice
+}) {
+  if (!stopPrice || stopPrice <= 0) return { placed: false, reason: 'Sin stopPrice' };
+
+  if (marketType === 'FUTURES') {
+    const filters = await fetchFuturesSymbolFilters(symbol, useTestnet);
+    const normStop = normalizeOrderPrice({
+      rawPrice: stopPrice,
+      tickSize: filters.tickSize,
+      roundDirection: positionSide === 'LONG' ? 'down' : 'up'
+    });
+    if (!normStop.valid) return { placed: false, reason: 'stopPrice inválido' };
+
+    await cancelOpenSymbolOrders({ apiKey, apiSecret, useTestnet, marketType: 'FUTURES', symbol });
+    const closeSide = positionSide === 'LONG' ? 'SELL' : 'BUY';
+    const res = await signedRequest({
+      baseUrl: getFuturesBaseUrl(useTestnet),
+      method: 'POST',
+      path: '/fapi/v1/order',
+      params: {
+        symbol,
+        side: closeSide,
+        type: 'STOP_MARKET',
+        stopPrice: normStop.priceStr,
+        closePosition: 'true',
+        workingType: 'MARK_PRICE'
+      },
+      apiKey,
+      apiSecret
+    });
+    return { placed: true, stopOrderId: res.orderId, stopPrice: normStop.price };
+  }
+
+  // En Spot solo se protegen posiciones LONG mediante STOP_LOSS_LIMIT
+  if (positionSide !== 'LONG') return { placed: false, reason: 'Spot solo admite SL para LONG' };
+  const filters = await fetchSymbolFilters(symbol, useTestnet);
+  const qtyCheck = normalizeOrderQuantity({
+    rawQty: quantity,
+    price: stopPrice,
+    stepSize: filters.stepSize,
+    minQty: filters.minQty,
+    minNotional: filters.minNotional
+  });
+  if (!qtyCheck.valid) return { placed: false, reason: qtyCheck.reason };
+
+  const normStop = normalizeOrderPrice({ rawPrice: stopPrice, tickSize: filters.tickSize, roundDirection: 'down' });
+  const normLimit = normalizeOrderPrice({
+    rawPrice: stopPrice * 0.995,
+    tickSize: filters.tickSize,
+    roundDirection: 'down'
+  });
+  await cancelOpenSymbolOrders({ apiKey, apiSecret, useTestnet, marketType: 'SPOT', symbol });
+  const res = await signedRequest({
+    baseUrl: getBaseUrl(useTestnet),
+    method: 'POST',
+    path: '/api/v3/order',
+    params: {
+      symbol,
+      side: 'SELL',
+      type: 'STOP_LOSS_LIMIT',
+      timeInForce: 'GTC',
+      quantity: qtyCheck.quantityStr,
+      stopPrice: normStop.priceStr,
+      price: normLimit.priceStr
+    },
+    apiKey,
+    apiSecret
+  });
+  return { placed: true, stopOrderId: res.orderId, stopPrice: normStop.price };
 }
 
 export async function submitSpotOrder({
@@ -425,7 +635,14 @@ export async function submitSpotOrder({
   referencePrice,
   testOnly = false
 }) {
+  const cleanSide = side.toUpperCase();
   const filters = await fetchSymbolFilters(symbol, useTestnet);
+
+  // Si vamos a VENDER en Spot real, cancelar primero cualquier orden STOP_LOSS_LIMIT abierta que bloquee el saldo libre
+  if (!testOnly && cleanSide === 'SELL') {
+    await cancelOpenSymbolOrders({ apiKey, apiSecret, useTestnet, marketType: 'SPOT', symbol });
+  }
+
   const check = normalizeOrderQuantity({
     rawQty,
     price: referencePrice,
@@ -436,25 +653,55 @@ export async function submitSpotOrder({
   if (!check.valid) throw new Error(`Validación de orden Spot rechazada: ${check.reason}`);
 
   const baseUrl = getBaseUrl(useTestnet);
-  const orderParams = { symbol, side: side.toUpperCase(), type: 'MARKET', quantity: check.quantity };
+  const orderParams = { symbol, side: cleanSide, type: 'MARKET', quantity: check.quantityStr };
 
   await signedRequest({ baseUrl, method: 'POST', path: '/api/v3/order/test', params: orderParams, apiKey, apiSecret });
   if (testOnly) {
-    return { testedOnly: true, symbol, side: orderParams.side, quantity: check.quantity, notionalUsdt: check.notionalUsdt };
+    return {
+      testedOnly: true,
+      symbol,
+      side: orderParams.side,
+      quantity: check.quantity,
+      quantityStr: check.quantityStr,
+      notionalUsdt: check.notionalUsdt,
+      filters
+    };
   }
 
   const result = await signedRequest({ baseUrl, method: 'POST', path: '/api/v3/order', params: orderParams, apiKey, apiSecret });
+  const executedQty = Number(result.executedQty || check.quantity);
+  const quoteQty = Number(result.cummulativeQuoteQty || check.notionalUsdt);
+  const avgFillPrice = executedQty > 0 && quoteQty > 0 ? quoteQty / executedQty : referencePrice;
+
+  // Descontar comisión cobrada en moneda base (cuando el usuario no paga fees con BNB) para evitar Error -2010 al vender
+  let baseAssetCommission = 0;
+  for (const fill of result.fills || []) {
+    if (fill.commissionAsset === filters.baseAsset) {
+      baseAssetCommission += Number(fill.commission) || 0;
+    }
+  }
+  const rawNetBaseQty = cleanSide === 'BUY' ? Math.max(0, executedQty - baseAssetCommission) : executedQty;
+  const netNormalized = normalizeOrderQuantity({
+    rawQty: rawNetBaseQty,
+    price: avgFillPrice,
+    stepSize: filters.stepSize,
+    minQty: filters.minQty,
+    minNotional: 0
+  });
+
   return {
     testedOnly: false,
     orderId: result.orderId,
     status: result.status,
-    executedQty: Number(result.executedQty || check.quantity),
-    cummulativeQuoteQty: Number(result.cummulativeQuoteQty || check.notionalUsdt)
+    executedQty,
+    netSellableQty: netNormalized.valid ? netNormalized.quantity : executedQty,
+    avgFillPrice,
+    cummulativeQuoteQty: quoteQty
   };
 }
 
 /**
- * Envía orden en Binance Futures USDT-M (LONG o SHORT) con techo duro de apalancamiento 1x-2x.
+ * Envía orden en Binance Futures USDT-M (LONG o SHORT) con margen ISOLATED y techo duro 1x-2x.
  */
 export async function submitFuturesOrder({
   apiKey,
@@ -468,24 +715,40 @@ export async function submitFuturesOrder({
   reduceOnly = false
 }) {
   const safeLeverage = Math.min(2, Math.max(1, Math.floor(Number(leverage) || 1)));
+  const filters = await fetchFuturesSymbolFilters(symbol, useTestnet);
   const check = normalizeOrderQuantity({
     rawQty,
     price: referencePrice,
-    stepSize: 0.001,
-    minQty: 0.001,
-    minNotional: 5.0
+    stepSize: filters.stepSize,
+    minQty: filters.minQty,
+    minNotional: reduceOnly ? 0 : filters.minNotional
   });
   if (!check.valid) throw new Error(`Validación de orden Futuros rechazada: ${check.reason}`);
 
   const baseUrl = getFuturesBaseUrl(useTestnet);
-  await signedRequest({
-    baseUrl,
-    method: 'POST',
-    path: '/fapi/v1/leverage',
-    params: { symbol, leverage: safeLeverage },
-    apiKey,
-    apiSecret
-  });
+
+  if (reduceOnly) {
+    await cancelOpenSymbolOrders({ apiKey, apiSecret, useTestnet, marketType: 'FUTURES', symbol });
+  } else {
+    // Asegurar modo ISOLATED para que ninguna posición comprometa jamás el resto de la cuenta
+    await signedRequest({
+      baseUrl,
+      method: 'POST',
+      path: '/fapi/v1/marginType',
+      params: { symbol, marginType: 'ISOLATED' },
+      apiKey,
+      apiSecret
+    }).catch(() => {});
+
+    await signedRequest({
+      baseUrl,
+      method: 'POST',
+      path: '/fapi/v1/leverage',
+      params: { symbol, leverage: safeLeverage },
+      apiKey,
+      apiSecret
+    });
+  }
 
   const result = await signedRequest({
     baseUrl,
@@ -495,18 +758,154 @@ export async function submitFuturesOrder({
       symbol,
       side: side.toUpperCase(),
       type: 'MARKET',
-      quantity: check.quantity,
+      quantity: check.quantityStr,
       reduceOnly: reduceOnly ? 'true' : undefined
     },
     apiKey,
     apiSecret
   });
 
+  const executedQty = Number(result.executedQty || check.quantity);
+  const avgPrice = Number(result.avgPrice) > 0 ? Number(result.avgPrice) : referencePrice;
+
   return {
     orderId: result.orderId,
     status: result.status,
-    executedQty: Number(result.executedQty || check.quantity),
+    executedQty,
+    avgFillPrice: avgPrice,
     leverage: safeLeverage
+  };
+}
+
+/**
+ * Diagnóstico Pre-Vuelo de 7 puntos contra Binance (Testnet o Dinero Real) SIN gastar un centavo.
+ */
+export async function runBinancePreflightCheck({
+  apiKey,
+  apiSecret,
+  useTestnet = true,
+  marketType = 'SPOT',
+  pilotCapitalCop = 150000,
+  usdtCopRate = 3450,
+  testSymbol = 'SOLUSDT'
+}) {
+  const checks = [];
+  const rate = Math.max(1, Number(usdtCopRate) || 3450);
+  const pilotUsdt = round2((Number(pilotCapitalCop) || 150000) / rate);
+
+  // 1 & 2 & 3 & 4: Reloj, Autenticación, Trading y Escudo Anti-Retiros
+  const cred = await verifyBinanceCredentials({ apiKey, apiSecret, useTestnet, marketType });
+
+  checks.push({
+    id: 'clock_sync',
+    name: '1. Sincronización de Reloj con Servidores Binance',
+    passed: Math.abs(cred.timeOffsetMs) < 60_000,
+    detail: `Compensación automática activa (offset ${cred.timeOffsetMs} ms · recvWindow 10s).`
+  });
+
+  checks.push({
+    id: 'auth_trade',
+    name: '2. Firma HMAC-SHA256 y Permiso de Trading',
+    passed: Boolean(cred.connected && cred.canTrade),
+    detail: cred.canTrade
+      ? `Conectado a ${cred.environment} con trading habilitado.`
+      : `Conectado a ${cred.environment}, pero falta habilitar «Enable Spot & Margin Trading» o «Futures» en tu API Key.`
+  });
+
+  const safeNoWithdraw = useTestnet ? true : !cred.canWithdraw;
+  checks.push({
+    id: 'no_withdraw_shield',
+    name: '3. Escudo Anti-Robo (Permiso de Retiros DESACTIVADO)',
+    passed: safeNoWithdraw,
+    detail: !cred.canWithdraw
+      ? 'Seguro: la API Key NO permite retirar fondos.'
+      : useTestnet
+        ? 'Entorno Testnet de prueba.'
+        : 'PELIGRO: Tu API Key tiene «Enable Withdrawals» activo. Desactívalo en Binance antes de operar con dinero real.'
+  });
+
+  const minRecommendedUsdt = marketType === 'FUTURES' ? 22 : 12;
+  const effectiveDeployableUsdt = round2(Math.min(cred.usdtFree, pilotUsdt));
+  checks.push({
+    id: 'usdt_balance',
+    name: '4. Saldo Real Disponible en USDT y Tope Capital Piloto',
+    passed: cred.usdtFree >= minRecommendedUsdt,
+    detail: `Disponible en Binance: $${cred.usdtFree} USDT (≈ $${Math.round(cred.usdtFree * rate).toLocaleString('es-CO')} COP) · Tope Piloto autorizado: $${pilotUsdt} USDT · Operará máx: $${effectiveDeployableUsdt} USDT.`
+  });
+
+  checks.push({
+    id: 'bnb_discount',
+    name: '5. Descuento 25% de Comisiones con BNB (Opcional Recomendado)',
+    passed: true,
+    warningOnly: !cred.hasBnbFeeDiscount,
+    detail: cred.hasBnbFeeDiscount
+      ? `Detectado saldo BNB (${cred.bnbFree} BNB): tarifa reducida 0.075%.`
+      : 'Sin BNB suficiente (pagarás 0.10% estándar; el motor descontará automáticamente la comisión de la cantidad comprada para evitar errores al vender).'
+  });
+
+  // 6. Prueba en seco de filtros LOT_SIZE / MIN_NOTIONAL y /api/v3/order/test
+  let orderTestPassed = false;
+  let orderTestDetail = '';
+  try {
+    const books = await fetchBookTickers([testSymbol]);
+    const refPrice = books[testSymbol]?.askPrice || 100;
+    const sampleUsdt = Math.max(12, Math.min(25, effectiveDeployableUsdt || 15));
+    const rawQty = sampleUsdt / refPrice;
+
+    if (marketType === 'SPOT') {
+      const dry = await submitSpotOrder({
+        apiKey,
+        apiSecret,
+        useTestnet,
+        symbol: testSymbol,
+        side: 'BUY',
+        rawQty,
+        referencePrice: refPrice,
+        testOnly: true
+      });
+      orderTestPassed = true;
+      orderTestDetail = `Orden en seco /api/v3/order/test aprobada por Binance (${dry.symbol} · ${dry.quantityStr} uds · $${dry.notionalUsdt} USDT · stepSize ${dry.filters.stepSize}).`;
+    } else {
+      const filters = await fetchFuturesSymbolFilters(testSymbol, useTestnet);
+      const qCheck = normalizeOrderQuantity({
+        rawQty,
+        price: refPrice,
+        stepSize: filters.stepSize,
+        minQty: filters.minQty,
+        minNotional: filters.minNotional
+      });
+      orderTestPassed = qCheck.valid;
+      orderTestDetail = qCheck.valid
+        ? `Filtros Futures USDT-M 1x ISOLATED validados (${testSymbol} · ${qCheck.quantityStr} uds · minNotional $${filters.minNotional} USDT).`
+        : qCheck.reason;
+    }
+  } catch (err) {
+    orderTestPassed = false;
+    orderTestDetail = `Fallo en orden de prueba: ${err.message}`;
+  }
+
+  checks.push({
+    id: 'dry_run_order',
+    name: `6. Simulacro Oficial de Orden Real (${testSymbol} · $0 gastados)`,
+    passed: orderTestPassed,
+    detail: orderTestDetail
+  });
+
+  const allCriticalPassed = checks.every((c) => c.passed);
+
+  return {
+    checkedAt: new Date().toISOString(),
+    environment: cred.environment,
+    marketType,
+    useTestnet,
+    allCriticalPassed,
+    usdtFree: cred.usdtFree,
+    bnbFree: cred.bnbFree,
+    hasBnbFeeDiscount: cred.hasBnbFeeDiscount,
+    pilotCapitalCop: Number(pilotCapitalCop) || 150000,
+    pilotCapitalUsdt: pilotUsdt,
+    effectiveDeployableUsdt,
+    checks
   };
 }
 

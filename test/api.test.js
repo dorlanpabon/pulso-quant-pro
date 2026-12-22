@@ -55,6 +55,39 @@ function createMockMarketClient() {
         close: base,
         volume: 1000
       }));
+    },
+    mockWithdrawEnabled: false,
+    spotOrdersLog: [],
+    protectiveStopsLog: [],
+    async verifyBinanceCredentials({ useTestnet }) {
+      return {
+        connected: true,
+        environment: useTestnet ? 'BINANCE_SPOT_TESTNET' : 'BINANCE_SPOT_LIVE',
+        marketType: 'SPOT',
+        useTestnet,
+        timeOffsetMs: -14,
+        canTrade: true,
+        canWithdraw: this.mockWithdrawEnabled,
+        usdtFree: 120.0,
+        bnbFree: 0.05,
+        hasBnbFeeDiscount: true,
+        balances: [{ asset: 'USDT', free: 120.0, locked: 0 }, { asset: 'BNB', free: 0.05, locked: 0 }]
+      };
+    },
+    async submitSpotOrder({ symbol, side, rawQty, referencePrice }) {
+      this.spotOrdersLog.push({ symbol, side, rawQty, referencePrice });
+      return {
+        testedOnly: false,
+        orderId: 9000 + this.spotOrdersLog.length,
+        status: 'FILLED',
+        executedQty: rawQty,
+        netSellableQty: rawQty,
+        avgFillPrice: referencePrice
+      };
+    },
+    async placeExchangeProtectiveStop({ symbol, quantity, stopPrice }) {
+      this.protectiveStopsLog.push({ symbol, quantity, stopPrice });
+      return { placed: true, stopOrderId: 7000 + this.protectiveStopsLog.length, stopPrice };
     }
   };
 }
@@ -168,6 +201,50 @@ test('API v3 integración: TP1 tick-a-tick tiempo real, SSE stream, seguridad PI
     }).then((r) => r.json());
     assert.equal(fwRes.ok, true);
     assert.ok(fwRes.data.suite.resultsByTf['15m']);
+
+    // 5C. Flujo Dinero Real: Escudo Anti-Retiros + Tope Capital Piloto + Orden TP1 y SL Nativo en Binance
+    engine.market.mockWithdrawEnabled = true;
+    const unsafePilot = await fetch(`${baseUrl}/api/binance/activate-live-pilot`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'LIVE_SPOT', pilotCapitalCop: 150000, maxOrderCop: 80000, confirmRiskAcknowledgement: true })
+    });
+    assert.equal(unsafePilot.status, 500);
+    const unsafeJson = await unsafePilot.json();
+    assert.ok(unsafeJson.error.includes('ANTI-ROBO'), 'Debe rechazar llaves con permiso de retiro');
+
+    engine.market.mockWithdrawEnabled = false;
+    const safePilot = await fetch(`${baseUrl}/api/binance/activate-live-pilot`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'LIVE_SPOT', pilotCapitalCop: 150000, maxOrderCop: 80000, confirmRiskAcknowledgement: true })
+    }).then((r) => r.json());
+    assert.equal(safePilot.ok, true);
+    assert.equal(safePilot.data.activatedMode, 'LIVE_SPOT');
+    assert.ok(safePilot.data.deployableUsdt < 45, 'Aunque la cuenta tenga $120 USDT, solo autoriza el Tope Piloto (~$42.6 USDT)');
+
+    // Abrir orden LIVE_SPOT ($70.000 COP ≈ $19.8 USDT -> permite cosecha parcial 45% > $5.25 USDT)
+    const liveOpen = await fetch(`${baseUrl}/api/trade/open`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ symbol: 'SOLUSDT', side: 'LONG', amountCop: 70000, tp1: 56.0, tp2: 58.0, stopLoss: 54.0 })
+    }).then((r) => r.json());
+    assert.equal(liveOpen.ok, true);
+    assert.equal(engine.market.spotOrdersLog.length, 1, 'Debe enviar BUY real a Binance');
+    assert.equal(engine.market.protectiveStopsLog.length, 1, 'Debe colocar Stop-Loss nativo en Binance al abrir');
+
+    // Simular TP1 en LIVE_SPOT: debe enviar SELL parcial real del 45% a Binance y mover el Stop-Loss nativo a Break-Even
+    engine.tickThrottleMap.set('SOLUSDT', 0);
+    await engine.handleRealtimeBookTick('SOLUSDT', { symbol: 'SOLUSDT', bidPrice: 56.15, askPrice: 56.18, spreadPct: 0.03 });
+    assert.equal(engine.market.spotOrdersLog.length, 2, 'Debe enviar SELL parcial real del 45% en TP1');
+    assert.equal(engine.market.spotOrdersLog[1].side, 'SELL');
+    assert.equal(engine.market.protectiveStopsLog.length, 2, 'Debe actualizar el Stop-Loss nativo en Binance a Break-Even');
+
+    // Simular TP2 en LIVE_SPOT: debe enviar SELL final del 55% restante
+    engine.tickThrottleMap.set('SOLUSDT', 0);
+    await engine.handleRealtimeBookTick('SOLUSDT', { symbol: 'SOLUSDT', bidPrice: 58.2, askPrice: 58.25, spreadPct: 0.03 });
+    assert.equal(engine.market.spotOrdersLog.length, 3, 'Debe cerrar el 55% restante en Binance al tocar TP2');
+    assert.equal(engine.state.positions.length, 0);
 
     // 6. Stream SSE /api/stream responde con event: tick
     const ac = new AbortController();

@@ -282,6 +282,28 @@ async function handleApiRequest({ req, res, pathname, method, url, engine, produ
     return sendJson(res, 200, { ok: true, data: result });
   }
 
+  if (method === 'POST' && pathname === '/api/binance/preflight') {
+    const body = await readJsonBody(req);
+    const result = await engine.runPreflight({
+      useTestnet: Boolean(body.useTestnet),
+      marketType: body.marketType || 'SPOT',
+      pilotCapitalCop: body.pilotCapitalCop ? Number(body.pilotCapitalCop) : undefined,
+      testSymbol: body.testSymbol || 'SOLUSDT'
+    });
+    return sendJson(res, 200, { ok: true, data: result });
+  }
+
+  if (method === 'POST' && pathname === '/api/binance/activate-live-pilot') {
+    const body = await readJsonBody(req);
+    const result = await engine.activateLivePilot({
+      mode: body.mode || 'LIVE_SPOT',
+      pilotCapitalCop: Number(body.pilotCapitalCop) || 150000,
+      maxOrderCop: Number(body.maxOrderCop) || 75000,
+      confirmRiskAcknowledgement: Boolean(body.confirmRiskAcknowledgement)
+    });
+    return sendJson(res, 200, { ok: true, data: result });
+  }
+
   if (method === 'POST' && pathname === '/api/telegram/test') {
     const result = await engine.sendTelegramAlert(
       '✅ *Pulso Quant Pro v3.0 (Tiempo Real) conectado.*\nRecibirás alertas instantáneas al abrir, asegurar TP1 Break-Even o cerrar operaciones.'

@@ -180,22 +180,25 @@ export function normalizeOrderQuantity({
 
   const decimals = countDecimals(stepNum);
   const steps = Math.floor((qtyNum + 1e-12) / stepNum);
-  const normalized = Number((steps * stepNum).toFixed(decimals));
+  const quantityStr = (steps * stepNum).toFixed(decimals);
+  const normalized = Number(quantityStr);
   const notionalUsdt = normalized * priceNum;
 
   if (normalized < minQtyNum) {
     return {
       valid: false,
       quantity: normalized,
+      quantityStr,
       notionalUsdt: round4(notionalUsdt),
-      reason: `Cantidad (${normalized}) menor al mínimo LOT_SIZE (${minQtyNum}).`
+      reason: `Cantidad (${quantityStr}) menor al mínimo LOT_SIZE (${minQtyNum}).`
     };
   }
 
-  if (notionalUsdt < minNotionalNum) {
+  if (minNotionalNum > 0 && notionalUsdt < minNotionalNum) {
     return {
       valid: false,
       quantity: normalized,
+      quantityStr,
       notionalUsdt: round4(notionalUsdt),
       reason: `Valor nocional ($${round2(notionalUsdt)} USDT) menor al mínimo de Binance ($${minNotionalNum} USDT).`
     };
@@ -204,8 +207,32 @@ export function normalizeOrderQuantity({
   return {
     valid: true,
     quantity: normalized,
+    quantityStr,
     notionalUsdt: round4(notionalUsdt),
     reason: 'OK'
+  };
+}
+
+/**
+ * Ajusta un precio (ej. Stop-Loss en Exchange) al tickSize oficial de PRICE_FILTER sin ruido flotante.
+ */
+export function normalizeOrderPrice({ rawPrice, tickSize = 0.01, roundDirection = 'nearest' }) {
+  const p = Number(rawPrice);
+  const t = Number(tickSize) || 0.01;
+  if (!Number.isFinite(p) || p <= 0) return { valid: false, price: 0, priceStr: '0' };
+  const decimals = countDecimals(t);
+  const ratio = p / t;
+  const ticks =
+    roundDirection === 'down'
+      ? Math.floor(ratio + 1e-12)
+      : roundDirection === 'up'
+        ? Math.ceil(ratio - 1e-12)
+        : Math.round(ratio);
+  const priceStr = (ticks * t).toFixed(decimals);
+  return {
+    valid: Number(priceStr) > 0,
+    price: Number(priceStr),
+    priceStr
   };
 }
 
