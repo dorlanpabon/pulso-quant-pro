@@ -33,6 +33,7 @@ import {
   computeVolatilityTargetedSize,
   computeOrderFlowMetrics,
   computeAstraRingScore,
+  computeProgressiveRatchetStop,
   FULL_UNIVERSE,
   TIER1_RADAR_GEMS
 } from '../src/autonomous-omega.js';
@@ -252,10 +253,20 @@ test('omega v6 autónomo: Fuerza Relativa Transversal, Choppiness Gate, tamaño 
     usdtCopRate: 3450
   });
   assert.equal(omega.ready, true);
-  assert.ok(omega.leaders.length >= 3);
-  assert.ok(omega.laggards.length >= 3);
+  assert.ok(omega.leaders.length >= 2);
+  assert.ok(omega.laggards.length >= 2);
   assert.equal(omega.ringTelemetry.length, FULL_UNIVERSE.length);
   assert.ok(omega.ringTelemetry[0].ringScore >= 0 && omega.ringTelemetry[0].ringScore <= 99);
+
+  const ratchet1 = computeProgressiveRatchetStop({
+    side: 'LONG',
+    entryPrice: 100,
+    currentStopLoss: 98,
+    initialRiskDist: 2,
+    extremePrice: 103.5,
+    atr: 0.8
+  });
+  assert.ok(ratchet1 >= 101.3, 'Ratchet Progresivo a 1.75R debe bloquear al menos +0.65R (+1.30)');
 
   const oflow = computeOrderFlowMetrics(candles1hBySymbol.BTCUSDT, 250);
   const ring = computeAstraRingScore({

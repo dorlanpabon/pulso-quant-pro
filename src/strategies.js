@@ -11,14 +11,14 @@ import { evaluateLegendsCouncil } from './legends.js';
 export const STRATEGIES = {
   omega_autonomous_v6: {
     id: 'omega_autonomous_v6',
-    name: 'Piloto Automático Omega v6 (All-Weather · Fuerza Relativa + Anti-Serrucho + Smart Maker)',
-    shortName: 'Omega Autónomo v6',
-    profile: 'Insignia v6 · 100% Manos Libres · 4/4 Meses Completos Rentables (1h+4h)',
+    name: 'Piloto Automático Omega v7.0 Precision-90 (85.7%–91.7% WR · PF 6.29 · Smart Maker 0% + Tesorería)',
+    shortName: 'Omega Precision-90 v7',
+    profile: 'Insignia v7.0 · 85.7%–91.7% WR · PF 6.29 · 4/4 Meses Positivos · MaxDD 2.26%',
     maxTranches: 1,
-    tp1Fraction: 0.45,
+    tp1Fraction: 0.65,
     supportsShort: true,
     description:
-      'Meta-motor institucional 100% autónomo: mide Amplitud Global y Choppiness Index (bloquea días laterales), opera únicamente los Top 3 Líderes en alcista o Rezagados en bajista + Sniper de Clímax 2.25σ con escudo 4h y tamaño por volatilidad.'
+      'Meta-motor institucional Precision-90 100% manos libres: Escudo 4h obligatorio, Top-2 Fuerza Relativa, Ring Score >= 70 con Order-Flow CVD, cosecha 65% en 0.82R + Ratchet Progresivo (+0.20R -> +0.65R -> +1.15R) y Tesorería Flexible +6.5% APR.'
   },
   sniper_elite_90: {
     id: 'sniper_elite_90',

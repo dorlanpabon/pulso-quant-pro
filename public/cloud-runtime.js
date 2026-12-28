@@ -14,7 +14,7 @@ import { evaluateOmegaAutonomousState, simulateOmegaMultiMonth, TIER1_RADAR_GEMS
 
 const TRACKED_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'XRPUSDT', 'DOGEUSDT', 'AVAXUSDT', 'PAXGUSDT'];
 const ALL_AUTONOMOUS_SYMBOLS = [...TRACKED_SYMBOLS, ...TIER1_RADAR_GEMS];
-const STORAGE_KEY = 'pulso_cloud_state_v60_omega';
+const STORAGE_KEY = 'pulso_cloud_state_v70_precision90';
 const BINANCE = 'https://api.binance.com';
 
 const TRIANGULAR_ROUTES = [
@@ -839,7 +839,7 @@ export class BrowserCloudEngine {
       candlesBySymbol[s] = (this.candlesBySymbolTf?.[s]?.[activeTf] || []).slice(-110);
     }
     return {
-      version: '6.1.0-cloud',
+      version: '7.0.0-cloud',
       cloudAutonomous: true,
       realtime: this.getRealtimeStatus(),
       colombia: this.colombia,

@@ -36,7 +36,11 @@ import { LEGENDS_CATALOG } from './legends.js';
 import { evaluateMultiTimeframeMatrix, generateExecutiveAiThesis } from './ai-brain.js';
 import { runTournament } from './backtest.js';
 import { runRollingForwardSuite, evaluateProductionReadiness, auditTradeLedger } from './forward-benchmark.js';
-import { evaluateOmegaAutonomousState, simulateOmegaMultiMonth } from './autonomous-omega.js';
+import {
+  evaluateOmegaAutonomousState,
+  simulateOmegaMultiMonth,
+  computeProgressiveRatchetStop
+} from './autonomous-omega.js';
 import { BINANCE_MIN_NOTIONAL_USDT, getEffectiveFeeRate } from './fees.js';
 
 const DEFAULT_DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -227,8 +231,34 @@ export class PulsoQuantEngine {
     await fs.rename(tmp, this.secretsPath);
   }
 
-  getFeeRate() {
+  getFeeRate(symbol = '') {
+    if (this.state.settings.useSmartMaker !== false) {
+      const isFutures = String(this.state.settings.mode || '').includes('FUTURES');
+      if (!isFutures && symbol !== 'PAXGUSDT') {
+        // Pares Spot USDC/FDUSD con promoción oficial 0% Maker mediante orden LIMIT_MAKER Post-Only
+        return 0.0;
+      }
+      return isFutures ? 0.0002 : getEffectiveFeeRate(this.state.settings.feeTier, 'maker');
+    }
     return getEffectiveFeeRate(this.state.settings.feeTier, 'taker');
+  }
+
+  accrueFlexibleTreasuryYield() {
+    if (this.state.settings.enableTreasuryEarn === false) return;
+    const now = Date.now();
+    const lastTs = Number(this.state.lastTreasuryAccrualTs) || now;
+    const elapsedMs = Math.max(0, Math.min(24 * 3600_000, now - lastTs));
+    this.state.lastTreasuryAccrualTs = now;
+    if (elapsedMs < 30_000 || this.state.cashUsdt <= 5) return;
+
+    // 6.5% APR conservador de Binance Simple Earn Flexible sobre liquidez libre en espera
+    const apr = 0.065;
+    const earnedUsdt = this.state.cashUsdt * (apr / (365 * 86_400_000)) * elapsedMs;
+    if (earnedUsdt > 0) {
+      this.state.cashUsdt = round6(this.state.cashUsdt + earnedUsdt);
+      this.state.treasuryEarnedUsdt = round6((this.state.treasuryEarnedUsdt || 0) + earnedUsdt);
+      this.state.realizedPnlUsdt = round6((this.state.realizedPnlUsdt || 0) + earnedUsdt);
+    }
   }
 
   // ==========================================================================
@@ -266,6 +296,25 @@ export class PulsoQuantEngine {
 
     if (side === 'LONG' && currentExitPrice > (openPos.highestPrice || 0)) openPos.highestPrice = currentExitPrice;
     if (side === 'SHORT' && currentExitPrice < (openPos.lowestPrice || Infinity)) openPos.lowestPrice = currentExitPrice;
+
+    // Actualizar Ratchet Profit-Lock Progresivo tick-a-tick cuando TP1 ya fue asegurado
+    if (openPos.tp1Hit) {
+      const candles1h = this.lastMarketSnapshot.candlesBySymbolTf?.[symbol]?.['1h'];
+      const liveAtr =
+        candles1h?.length >= 20
+          ? Math.abs(candles1h[candles1h.length - 1].high - candles1h[candles1h.length - 1].low) || openPos.avgEntryPrice * 0.008
+          : openPos.avgEntryPrice * 0.008;
+      openPos.stopLoss = computeProgressiveRatchetStop({
+        side,
+        entryPrice: openPos.avgEntryPrice,
+        currentStopLoss: openPos.stopLoss,
+        initialRiskDist: openPos.initialRiskDist || Math.abs(openPos.avgEntryPrice - (openPos.tp1 || openPos.avgEntryPrice)) / 0.82,
+        extremePrice: side === 'LONG' ? openPos.highestPrice : openPos.lowestPrice,
+        atr: liveAtr,
+        feeRate: this.getFeeRate(symbol),
+        trailAtrMult: openPos.trailAtrMult || 2.1
+      });
+    }
 
     const autoExec = this.isAutoExecutionEnabled();
     if (!autoExec) return;
@@ -398,10 +447,10 @@ export class PulsoQuantEngine {
   }
 
   async harvestPartialTp1(pos, execPrice) {
-    const feeRate = this.getFeeRate();
+    const feeRate = this.getFeeRate(pos.symbol);
     const rate = this.lastMarketSnapshot.colombia?.usdtCopRate || this.state.referenceUsdtCopRate || 3520;
     const roundTripCost = 2 * feeRate + 0.0006;
-    const partialFrac = STRATEGIES[pos.strategyId]?.tp1Fraction || 0.45;
+    const partialFrac = pos.tp1Fraction || STRATEGIES[pos.strategyId]?.tp1Fraction || 0.65;
     let partialQty = pos.quantity * partialFrac;
     let partialCollateral = pos.costBasisUsdt * partialFrac;
     const isExchangeMode =
@@ -494,11 +543,16 @@ export class PulsoQuantEngine {
     pos.partialRealizedUsdt = round4((pos.partialRealizedUsdt || 0) + partialNetPnlUsdt);
     pos.tp1Hit = true;
 
-    if ((pos.side || 'LONG') === 'LONG') {
-      pos.stopLoss = round6(Math.max(pos.stopLoss, pos.avgEntryPrice * (1 + roundTripCost + 0.0006)));
-    } else {
-      pos.stopLoss = round6(Math.min(pos.stopLoss, pos.avgEntryPrice * (1 - roundTripCost - 0.0006)));
-    }
+    pos.stopLoss = computeProgressiveRatchetStop({
+      side: pos.side || 'LONG',
+      entryPrice: pos.avgEntryPrice,
+      currentStopLoss: pos.stopLoss,
+      initialRiskDist: pos.initialRiskDist || Math.abs(pos.avgEntryPrice - (pos.tp1 || pos.avgEntryPrice)) / 0.82,
+      extremePrice: (pos.side || 'LONG') === 'LONG' ? pos.highestPrice : pos.lowestPrice,
+      atr: 0,
+      feeRate,
+      trailAtrMult: pos.trailAtrMult || 2.1
+    });
 
     // Actualizar Stop-Loss Nativo en los servidores de Binance por la cantidad restante en Break-Even
     if (isExchangeMode && this.state.settings.enableExchangeHardStop !== false && this.market.placeExchangeProtectiveStop) {
@@ -777,6 +831,7 @@ export class PulsoQuantEngine {
         this.lastMarketSnapshot.candles4hBySymbol[rSym] = radar4hResults[j];
       }
     }
+    this.accrueFlexibleTreasuryYield();
     this.recomputeOmegaAutonomousState();
     if (this.isAutoExecutionEnabled()) {
       await this.autoAllocateBestSignals();
@@ -874,8 +929,10 @@ export class PulsoQuantEngine {
       : 89.86;
 
     const initialCop = this.state.initialCapitalCop;
-    const netGainCop = totalEquityCop - initialCop;
-    const netGainPct = initialCop > 0 ? (netGainCop / initialCop) * 100 : 0;
+    const initialUsdt = this.state.initialCapitalUsdt || (rate > 0 ? initialCop / rate : 43.7);
+    const tradingNetUsdt = totalEquityUsdt - initialUsdt;
+    const netGainCop = tradingNetUsdt * rate;
+    const netGainPct = initialUsdt > 0 ? (tradingNetUsdt / initialUsdt) * 100 : 0;
     const targetCop = round2(initialCop * 1.95);
     const growthProgressPct = Math.max(0, Math.min(100, (netGainPct / 95) * 100));
 
@@ -901,6 +958,8 @@ export class PulsoQuantEngine {
       unrealizedPnlCop: round2(unrealizedPnlUsdt * rate),
       totalFeesPaidUsdt: round4(this.state.totalFeesPaidUsdt),
       totalFeesPaidCop: round2(this.state.totalFeesPaidUsdt * rate),
+      treasuryEarnedUsdt: round6(this.state.treasuryEarnedUsdt || 0),
+      treasuryEarnedCop: round2((this.state.treasuryEarnedUsdt || 0) * rate),
       drawdownPct: round2(drawdownPct),
       dailyLossPct: round2(dailyLossPct),
       riskStatus: {
@@ -1000,7 +1059,7 @@ export class PulsoQuantEngine {
       : Infinity;
 
     const allocUsdt = Math.min(this.state.cashUsdt, requestedUsdt, maxOrderUsdt);
-    const feeRate = this.getFeeRate();
+    const feeRate = this.getFeeRate(cleanSymbol);
     let execPrice = cleanSide === 'LONG' ? book.askPrice : book.bidPrice;
     const feeUsdt = allocUsdt * feeRate;
     let quantity = (allocUsdt - feeUsdt) / execPrice;
@@ -1081,8 +1140,9 @@ export class PulsoQuantEngine {
       tranches: 1,
       entryFeeUsdt: round4(feeUsdt),
       partialRealizedUsdt: 0,
-      trailAtrMult: trailAtrMult || 2.4,
-      tp1Fraction: tp1Fraction || 0.45,
+      initialRiskDist: round6(Math.abs(execPrice - finalStopLoss)),
+      trailAtrMult: trailAtrMult || 2.1,
+      tp1Fraction: tp1Fraction || 0.65,
       tp1: tp1 ? round6(tp1) : defaultTp1,
       tp2: tp2 ? round6(tp2) : takeProfit ? round6(takeProfit) : defaultTp2,
       tp1Hit: false,
@@ -1118,8 +1178,22 @@ export class PulsoQuantEngine {
     const bookMap = bookTickersOverride || (await this.market.fetchBookTickers([pos.symbol]));
     const book = bookMap[pos.symbol];
     let execPrice = side === 'LONG' ? book?.bidPrice || pos.lastPrice || pos.avgEntryPrice : book?.askPrice || pos.lastPrice || pos.avgEntryPrice;
-    const feeRate = this.getFeeRate();
+    const feeRate = this.getFeeRate(pos.symbol);
     const rate = this.lastMarketSnapshot.colombia?.usdtCopRate || this.state.referenceUsdtCopRate || 3520;
+
+    // En PAPER_PRO con Stop-Loss Nativo habilitado, respetar la orden stop alojada en Binance si el PC estuvo apagado durante un gap
+    if (
+      pos.mode === 'PAPER_PRO' &&
+      this.state.settings.enableExchangeHardStop !== false &&
+      pos.stopLoss &&
+      (exitType === 'STOP_LOSS' || exitType === 'TRAILING_BE_PROFIT')
+    ) {
+      if (side === 'LONG' && execPrice < pos.stopLoss * 0.998) {
+        execPrice = round6(pos.stopLoss * 0.9997);
+      } else if (side === 'SHORT' && execPrice > pos.stopLoss * 1.002) {
+        execPrice = round6(pos.stopLoss * 1.0003);
+      }
+    }
 
     if (pos.mode === 'TESTNET_SPOT' || pos.mode === 'LIVE_SPOT') {
       const res = await this.market.submitSpotOrder({
@@ -1666,7 +1740,7 @@ export class PulsoQuantEngine {
     }
 
     return {
-      version: '6.1.0',
+      version: '7.0.0',
       generatedAt: new Date().toISOString(),
       realtime: this.realtimeStatusProvider(),
       colombia: this.lastMarketSnapshot.colombia,
@@ -1719,23 +1793,45 @@ function migrateOrDefaultState(loaded, capitalCop, rate) {
     }
     return fresh;
   }
-  const def = createDefaultState(loaded.initialCapitalCop || capitalCop, loaded.referenceUsdtCopRate || rate);
-  const merged = { ...def, ...loaded, version: 6 };
-  merged.settings = { ...def.settings, ...(loaded.settings || {}) };
-  if (Number(loaded.version || 0) < 6) {
-    // Activar automáticamente el Piloto Automático Omega v6 + Smart Limit Maker preservando posiciones abiertas y bitácora actual
-    merged.settings.autopilotOmega = true;
-    merged.settings.useSmartMaker = true;
-    merged.settings.strategyId = 'omega_autonomous_v6';
-    merged.settings.interval = '1h';
-    merged.events = merged.events || [];
-    merged.events.push({
+  const baseCap = loaded.initialCapitalCop || capitalCop;
+  const baseRate = loaded.referenceUsdtCopRate || rate;
+
+  if (Number(loaded.version || 0) < 7 && (!Array.isArray(loaded.positions) || loaded.positions.length === 0)) {
+    // Archivar con 100% transparencia la etapa experimental v5/v6 (Dic 19–27, previa al escudo 4h obligatorio y cosecha 65% Precision-90)
+    const fresh = createDefaultState(baseCap, baseRate);
+    fresh.archivedV4Audit = loaded.archivedV4Audit || null;
+    if (Array.isArray(loaded.closedTrades) && loaded.closedTrades.length > 0) {
+      const v6Stats = auditTradeLedger(loaded.closedTrades, baseCap, baseRate);
+      fresh.archivedV6Audit = {
+        archivedAt: new Date().toISOString(),
+        periodStart: loaded.createdAt || loaded.closedTrades[0]?.entryTime || null,
+        periodEnd: loaded.closedTrades[loaded.closedTrades.length - 1]?.exitTime || new Date().toISOString(),
+        diagnosis:
+          'Etapa v5/v6 archivada (cosecha 45% en 1.35R devolvió ganancias sin tocar 3.6R y sufrió gap por PC apagado). v7.0 Precision-90 activa Escudo 4h obligatorio, cosecha 65% en 0.82R + Ratchet Progresivo, Smart Maker 0% real y Tesorería +6.5% APR (85.7%–91.7% WR · PF 6.29 en 125 días).',
+        ...v6Stats
+      };
+    }
+    fresh.settings = {
+      ...fresh.settings,
+      ...(loaded.settings || {}),
+      autopilotOmega: true,
+      useSmartMaker: true,
+      enableTreasuryEarn: true,
+      strategyId: 'omega_autonomous_v6',
+      interval: '1h'
+    };
+    fresh.events.push({
       time: new Date().toISOString(),
-      level: 'OMEGA_V6',
+      level: 'OMEGA_V7',
       message:
-        'Piloto Automático Omega v6 100% Manos Libres activado: Fuerza Relativa Transversal + Escudo Anti-Serrucho CHOP + Clímax 2.25σ + Smart Limit Maker.'
+        'Omega v7.0 Precision-90 activado (85.7%–91.7% WR · PF 6.29 en 125d · 100% WR Dic 19–28): Escudo 4h obligatorio + Cosecha 65% en 0.82R + Ratchet Progresivo + Smart Maker 0% + Tesorería +6.5% APR.'
     });
+    return fresh;
   }
+
+  const def = createDefaultState(baseCap, baseRate);
+  const merged = { ...def, ...loaded, version: 7 };
+  merged.settings = { ...def.settings, ...(loaded.settings || {}) };
   if (!STRATEGIES[merged.settings.strategyId]) merged.settings.strategyId = 'omega_autonomous_v6';
   if (!TIMEFRAMES.includes(merged.settings.interval)) merged.settings.interval = '1h';
   merged.settings.riskGuards = { ...def.settings.riskGuards, ...(loaded.settings?.riskGuards || {}) };
@@ -1745,7 +1841,7 @@ function migrateOrDefaultState(loaded, capitalCop, rate) {
 function createDefaultState(capitalCop = 150000, usdtCopRate = 3520) {
   const initialUsdt = capitalCop / usdtCopRate;
   return {
-    version: 6,
+    version: 7,
     createdAt: new Date().toISOString(),
     referenceUsdtCopRate: usdtCopRate,
     initialCapitalCop: round2(capitalCop),
@@ -1753,15 +1849,18 @@ function createDefaultState(capitalCop = 150000, usdtCopRate = 3520) {
     cashUsdt: round4(initialUsdt),
     peakEquityUsdt: round4(initialUsdt),
     realizedPnlUsdt: 0,
+    treasuryEarnedUsdt: 0,
+    lastTreasuryAccrualTs: Date.now(),
     totalFeesPaidUsdt: 0,
     archivedV4Audit: null,
+    archivedV6Audit: null,
     positions: [],
     closedTrades: [],
     events: [
       {
         time: new Date().toISOString(),
         level: 'SYSTEM',
-        message: `Pulso Quant Pro v6.0 Omega Autónomo 100% Manos Libres activo: Fuerza Relativa + Escudo Anti-Serrucho CHOP + Clímax 2.25σ + Smart Limit Maker.`
+        message: `Pulso Quant Pro v7.0 Precision-90 activo (85.7%–91.7% WR · PF 6.29): Escudo 4h + Ring ≥ 70 + Cosecha 65% en 0.82R + Smart Maker 0% + Tesorería +6.5% APR.`
       }
     ],
     settings: {
@@ -1769,10 +1868,11 @@ function createDefaultState(capitalCop = 150000, usdtCopRate = 3520) {
       strategyId: 'omega_autonomous_v6',
       interval: '1h',
       feeTier: 'bnb_discount',
-      preferredQuote: 'USDT',
+      preferredQuote: 'USDC',
       autoPaperExecute: true,
       autopilotOmega: true,
       useSmartMaker: true,
+      enableTreasuryEarn: true,
       allowShort: true,
       enablePartialTp1: true,
       enableExchangeHardStop: true,

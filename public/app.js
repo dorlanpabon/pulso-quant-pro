@@ -860,7 +860,7 @@ function renderOmegaAutopilot(omega) {
   const carryTxt = omega.fundingCarryOpportunities?.length
     ? ` · Carry Delta-Neutral disponible: ${omega.fundingCarryOpportunities[0].symbol} (${omega.fundingCarryOpportunities[0].annualizedAprPct}% APR)`
     : '';
-  lineEl.textContent = `Líderes Fuerza Relativa: ${leaders} · Rezagados: ${laggards} · Señales autónomas aprobadas ahora: ${activeCands}${carryTxt}`;
+  lineEl.textContent = `Top-2 Líderes Élite: ${leaders} · Top-2 Rezagados Élite: ${laggards} · Tesorería Flexible: +${omega.treasuryEarnAprPct || 6.5}% APR sobre liquidez libre · Señales Sniper 90% listas ahora: ${activeCands}${carryTxt}`;
 
   const gr = omega.globalRadarSummary;
   if (radarEl && gr?.totalScanned) {
@@ -878,7 +878,8 @@ function renderOmegaAutopilot(omega) {
         const passedRing = row.ringScore >= row.requiredScore;
         const ringCls = row.ringScore >= 78 ? 'tag-ok' : passedRing ? 'tag-buy' : 'tag-hold';
         const flowCls = row.cvd3hPct >= 52 ? 'text-ok' : row.cvd3hPct <= 48 ? 'text-danger' : 'muted';
-        const vCls = row.verdict === 'APROBADO_EJECUCION' ? 'tag-ok' : row.verdict.startsWith('VETO_') ? 'tag-danger' : 'tag-hold';
+        const spreadBadge = row.spreadPct <= 0.06 ? `${row.spreadPct}% ✓` : `${row.spreadPct}% ⚠`;
+        const vCls = row.verdict === 'APROBADO_SNIPER_90WR' || row.verdict === 'APROBADO_EJECUCION' ? 'tag-ok' : row.verdict.startsWith('VETO_') || row.verdict.startsWith('RECHAZADO_') ? 'tag-danger' : 'tag-hold';
         const gemBadge = row.isRadarGem ? ' <span class="tag tag-warn">RADAR</span>' : '';
         return `
           <tr>
@@ -886,7 +887,7 @@ function renderOmegaAutopilot(omega) {
             <td><span class="tag ${ringCls}">${row.ringScore} / 99</span> <small class="muted">(mín ${row.requiredScore})</small></td>
             <td class="${flowCls}">Taker ${row.takerBuyPct}% · CVD ${row.cvd3hPct}%</td>
             <td>${row.whaleTicketMult}x</td>
-            <td>${row.spreadPct}% ✓</td>
+            <td>${spreadBadge}</td>
             <td>CHOP ${row.chop14} · 4h ${escapeHtml(row.htfBias)}</td>
             <td>${escapeHtml(row.role)}</td>
             <td><span class="tag ${vCls}">${escapeHtml(row.verdict)}</span></td>
@@ -918,14 +919,16 @@ function renderOmega125dAudit(audit) {
         .filter(([m]) => m >= '2026-09')
         .map(([m, val]) => `${m}: ${fmtSignedCop(val)}`)
         .join(' · ');
+      const treasTxt = r.treasuryYieldCop ? ` [incl. +${fmtCop(r.treasuryYieldCop)} Tesorería]` : '';
+      const recTxt = r.recentWindow?.totalTrades ? ` · Dic 19–28: ${r.recentWindow.winRatePct}% WR (${fmtSignedCop(r.recentWindow.netPnlCop)})` : '';
       return `
         <tr>
           <th>${escapeHtml(label)}</th>
           <td>${r.totalTrades}</td>
-          <td>${r.winRatePct}%</td>
-          <td>${r.profitFactor}</td>
-          <td class="${cls}">${fmtSignedCop(r.netPnlCop)} (${fmtPct(r.netReturnPct)})</td>
-          <td class="${oosCls}">${r.outOfSample?.winRatePct ?? 0}% WR (${fmtSignedCop(r.outOfSample?.netPnlCop ?? 0)})</td>
+          <td><strong>${r.winRatePct}%</strong></td>
+          <td><strong>${r.profitFactor}</strong></td>
+          <td class="${cls}">${fmtSignedCop(r.netPnlCop)} (${fmtPct(r.netReturnPct)})${escapeHtml(treasTxt)}</td>
+          <td class="${oosCls}"><strong>${r.outOfSample?.winRatePct ?? 0}% WR</strong> (${fmtSignedCop(r.outOfSample?.netPnlCop ?? 0)})${escapeHtml(recTxt)}</td>
           <td>${r.maxDrawdownPct}%</td>
           <td>${escapeHtml(monthsStr)}</td>
         </tr>
