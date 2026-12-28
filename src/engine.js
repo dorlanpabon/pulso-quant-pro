@@ -7,6 +7,7 @@
  */
 
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import {
   TRACKED_SYMBOLS,
@@ -130,7 +131,33 @@ export class PulsoQuantEngine {
     if (savedSecrets) {
       this.secrets = { ...this.secrets, ...savedSecrets };
     }
+    await this.syncEnvSecrets();
     return this.state;
+  }
+
+  async syncEnvSecrets() {
+    if (this.secrets.binanceApiKey && this.secrets.binanceApiSecret) return;
+    let envKey = process.env.BINANCE_API_KEY || '';
+    let envSecret = process.env.BINANCE_API_SECRET || '';
+    if (!envKey || !envSecret) {
+      try {
+        const homeEnv = await fs.readFile(path.join(os.homedir(), '.env'), 'utf8');
+        for (const rawLine of homeEnv.split(/\r?\n/)) {
+          const line = rawLine.trim();
+          if (!line || line.startsWith('#')) continue;
+          const eq = line.indexOf('=');
+          if (eq === -1) continue;
+          const k = line.slice(0, eq).trim();
+          const v = line.slice(eq + 1).trim().replace(/^['"]|['"]$/g, '');
+          if (k === 'BINANCE_API_KEY' && v && !envKey) envKey = v;
+          if (k === 'BINANCE_API_SECRET' && v && !envSecret) envSecret = v;
+        }
+      } catch {
+        // ~/.env opcional
+      }
+    }
+    if (envKey && !this.secrets.binanceApiKey) this.secrets.binanceApiKey = envKey;
+    if (envSecret && !this.secrets.binanceApiSecret) this.secrets.binanceApiSecret = envSecret;
   }
 
   attachRealtimeStatusProvider(fn) {
@@ -1419,6 +1446,7 @@ export class PulsoQuantEngine {
   }
 
   async verifyBinance({ useTestnet = true, marketType = 'SPOT' } = {}) {
+    await this.syncEnvSecrets();
     return this.market.verifyBinanceCredentials({
       apiKey: this.secrets.binanceApiKey,
       apiSecret: this.secrets.binanceApiSecret,
@@ -1428,6 +1456,7 @@ export class PulsoQuantEngine {
   }
 
   async runPreflight({ useTestnet = true, marketType = 'SPOT', pilotCapitalCop = null, testSymbol = 'SOLUSDT' } = {}) {
+    await this.syncEnvSecrets();
     if (!this.secrets.binanceApiKey || !this.secrets.binanceApiSecret) {
       throw new Error('Primero guarda tu Binance API Key y API Secret en la sección 2.');
     }
@@ -1472,6 +1501,7 @@ export class PulsoQuantEngine {
     if (isRealMoney && !confirmRiskAcknowledgement) {
       throw new Error('Debes confirmar expresamente las reglas de gestión de riesgo y Tope de Capital Piloto.');
     }
+    await this.syncEnvSecrets();
     if (!this.secrets.binanceApiKey || !this.secrets.binanceApiSecret) {
       throw new Error('Guarda primero tu Binance API Key y API Secret.');
     }

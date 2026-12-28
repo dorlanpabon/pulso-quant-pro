@@ -572,6 +572,20 @@ export async function verifyBinanceCredentials({ apiKey, apiSecret, useTestnet =
   const baseUrl = marketType === 'FUTURES' ? getFuturesBaseUrl(useTestnet) : getBaseUrl(useTestnet);
   const timeOffsetMs = await syncServerTimeOffset(baseUrl, true);
 
+  // En cuentas reales de Binance, account.canWithdraw indica KYC de la cuenta; el permiso real de la API Key está en /sapi/v1/account/apiRestrictions
+  let restrictions = null;
+  if (!useTestnet) {
+    restrictions = await signedRequest({
+      baseUrl: BINANCE_LIVE_URL,
+      method: 'GET',
+      path: '/sapi/v1/account/apiRestrictions',
+      apiKey,
+      apiSecret
+    }).catch(() => null);
+  }
+  const apiKeyCanWithdraw = restrictions ? Boolean(restrictions.enableWithdrawals) : false;
+  const ipRestricted = restrictions ? Boolean(restrictions.ipRestrict) : false;
+
   if (marketType === 'FUTURES') {
     const acc = await signedRequest({
       baseUrl,
@@ -585,6 +599,7 @@ export async function verifyBinanceCredentials({ apiKey, apiSecret, useTestnet =
       .map((a) => ({ asset: a.asset, free: Number(a.availableBalance), locked: Number(a.initialMargin) }));
     const usdtFree = balances.find((b) => b.asset === 'USDT')?.free || 0;
     const bnbFree = balances.find((b) => b.asset === 'BNB')?.free || 0;
+    const futEnabledOnKey = restrictions ? Boolean(restrictions.enableFutures) : true;
 
     return {
       connected: true,
@@ -592,8 +607,9 @@ export async function verifyBinanceCredentials({ apiKey, apiSecret, useTestnet =
       marketType: 'FUTURES',
       useTestnet,
       timeOffsetMs,
-      canTrade: Boolean(acc.canTrade),
-      canWithdraw: Boolean(acc.canWithdraw),
+      canTrade: Boolean(acc.canTrade) && futEnabledOnKey,
+      canWithdraw: apiKeyCanWithdraw,
+      ipRestricted,
       usdtFree: round4(usdtFree),
       bnbFree: round4(bnbFree),
       hasBnbFeeDiscount: bnbFree >= 0.002,
@@ -617,6 +633,24 @@ export async function verifyBinanceCredentials({ apiKey, apiSecret, useTestnet =
   const fdusdFree = balances.find((b) => b.asset === 'FDUSD')?.free || 0;
   const bnbFree = balances.find((b) => b.asset === 'BNB')?.free || 0;
   const preferredZeroFeeQuote = fdusdFree >= 11 ? 'FDUSD' : usdcFree >= 11 ? 'USDC' : 'USDT';
+  const spotEnabledOnKey = restrictions ? Boolean(restrictions.enableSpotAndMarginTrading) : true;
+
+  // Estimar valor USD de criptoactivos no-stable ya existentes en Spot (BTC, ETH, etc.)
+  let existingCryptoUsdt = 0;
+  const nonStableHoldings = balances.filter(
+    (b) => b.free > 0 && !['USDT', 'USDC', 'FDUSD', 'COP', 'ETHW'].includes(b.asset)
+  );
+  if (nonStableHoldings.length > 0) {
+    const pairsToPrice = nonStableHoldings.map((b) => `${b.asset}USDT`);
+    const books = await fetchBookTickers(pairsToPrice).catch(() => ({}));
+    for (const h of nonStableHoldings) {
+      const px = books[`${h.asset}USDT`]?.bidPrice || 0;
+      if (px > 0) {
+        h.estimatedUsdt = round2(h.free * px);
+        existingCryptoUsdt += h.free * px;
+      }
+    }
+  }
 
   return {
     connected: true,
@@ -624,11 +658,14 @@ export async function verifyBinanceCredentials({ apiKey, apiSecret, useTestnet =
     marketType: 'SPOT',
     useTestnet,
     timeOffsetMs,
-    canTrade: Boolean(account.canTrade),
-    canWithdraw: Boolean(account.canWithdraw),
+    canTrade: Boolean(account.canTrade) && spotEnabledOnKey,
+    canWithdraw: apiKeyCanWithdraw,
+    ipRestricted,
     usdtFree: round4(usdtFree),
     usdcFree: round4(usdcFree),
     fdusdFree: round4(fdusdFree),
+    existingCryptoUsdt: round2(existingCryptoUsdt),
+    nonStableHoldings: nonStableHoldings.filter((h) => (h.estimatedUsdt || 0) >= 0.5),
     preferredZeroFeeQuote,
     bnbFree: round4(bnbFree),
     hasBnbFeeDiscount: bnbFree >= 0.002,
@@ -1079,22 +1116,35 @@ export async function runBinancePreflightCheck({
   const safeNoWithdraw = useTestnet ? true : !cred.canWithdraw;
   checks.push({
     id: 'no_withdraw_shield',
-    name: '3. Escudo Anti-Robo (Permiso de Retiros DESACTIVADO)',
+    name: '3. Escudo Anti-Robo (Permiso de Retiros DESACTIVADO + IP)',
     passed: safeNoWithdraw,
     detail: !cred.canWithdraw
-      ? 'Seguro: la API Key NO permite retirar fondos.'
+      ? `Seguro: la API Key NO permite retirar fondos${cred.ipRestricted ? ' y está blindada por lista blanca de IP.' : '.'}`
       : useTestnet
         ? 'Entorno Testnet de prueba.'
         : 'PELIGRO: Tu API Key tiene «Enable Withdrawals» activo. Desactívalo en Binance antes de operar con dinero real.'
   });
 
-  const minRecommendedUsdt = marketType === 'FUTURES' ? 22 : 12;
-  const effectiveDeployableUsdt = round2(Math.min(cred.usdtFree, pilotUsdt));
+  const minRecommendedUsdt = marketType === 'FUTURES' ? 20 : 11;
+  const bestStableFree =
+    marketType === 'SPOT'
+      ? Math.max(Number(cred.usdtFree || 0), Number(cred.usdcFree || 0), Number(cred.fdusdFree || 0))
+      : Number(cred.usdtFree || 0);
+  const stableAssetName =
+    marketType === 'SPOT' && cred.preferredZeroFeeQuote && cred.preferredZeroFeeQuote !== 'USDT'
+      ? cred.preferredZeroFeeQuote
+      : 'USDT';
+  const effectiveDeployableUsdt = round2(Math.min(bestStableFree, pilotUsdt));
+  const holdingsHint =
+    bestStableFree < minRecommendedUsdt && (cred.existingCryptoUsdt || 0) > 5
+      ? ` (Detectamos $${cred.existingCryptoUsdt} USD ≈ $${Math.round(cred.existingCryptoUsdt * rate).toLocaleString('es-CO')} COP en cripto Spot: ${(cred.nonStableHoldings || []).map((h) => `${h.free} ${h.asset} ≈ $${h.estimatedUsdt}`).join(' + ')}; convierte ~$${Math.min(45, Math.round(pilotUsdt))} a USDC/USDT para operar).`
+      : '';
+
   checks.push({
     id: 'usdt_balance',
-    name: '4. Saldo Real Disponible en USDT y Tope Capital Piloto',
-    passed: cred.usdtFree >= minRecommendedUsdt,
-    detail: `Disponible en Binance: $${cred.usdtFree} USDT (≈ $${Math.round(cred.usdtFree * rate).toLocaleString('es-CO')} COP) · Tope Piloto autorizado: $${pilotUsdt} USDT · Operará máx: $${effectiveDeployableUsdt} USDT.`
+    name: '4. Saldo Libre en Stablecoin (USDT / USDC / FDUSD) y Tope Piloto',
+    passed: bestStableFree >= minRecommendedUsdt,
+    detail: `Liquidez libre para operar: $${round2(bestStableFree)} ${stableAssetName} (≈ $${Math.round(bestStableFree * rate).toLocaleString('es-CO')} COP) · Tope Piloto: $${pilotUsdt} USDT · Operará máx: $${effectiveDeployableUsdt} ${stableAssetName}.${holdingsHint}`
   });
 
   checks.push({
@@ -1163,8 +1213,10 @@ export async function runBinancePreflightCheck({
     marketType,
     useTestnet,
     allCriticalPassed,
-    usdtFree: cred.usdtFree,
+    usdtFree: bestStableFree,
     bnbFree: cred.bnbFree,
+    existingCryptoUsdt: cred.existingCryptoUsdt || 0,
+    nonStableHoldings: cred.nonStableHoldings || [],
     hasBnbFeeDiscount: cred.hasBnbFeeDiscount,
     pilotCapitalCop: Number(pilotCapitalCop) || 150000,
     pilotCapitalUsdt: pilotUsdt,
