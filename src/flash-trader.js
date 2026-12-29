@@ -10,11 +10,13 @@
 import {
   FLASH,
   FLASH_CANDLE_MS,
+  FLASH_PROFILES,
   FLASH_STRATEGY_ID,
   FLASH_TRIANGULAR_ROUTES,
   evaluateFlashRebound,
   evaluateFlashSniper15m,
   evaluateLiveTriangularArb,
+  getFlashProfile,
   pickCoins,
   planFlashEntries
 } from './flash.js';
@@ -58,6 +60,14 @@ export class FlashTrader extends StrategyTrader {
     this.lastCrossFetchAt = 0;
     this.arbRouteCooldowns = new Map();
     this.liveTickBusy = false;
+  }
+
+  get profileId() {
+    return getFlashProfile(this.engine.state.settings.flashProfile).id;
+  }
+
+  get profile() {
+    return getFlashProfile(this.engine.state.settings.flashProfile);
   }
 
   canTrade() {
@@ -115,7 +125,8 @@ export class FlashTrader extends StrategyTrader {
       candles5mBySymbol: byCoin5m,
       openTime: closedOpenTime,
       btcBull: this.isBtcBullish(),
-      feeRate
+      feeRate,
+      profile: this.profileId
     });
     this.reboundMarket = { ...reboundEval, closedAt: nowOpen };
 
@@ -127,7 +138,8 @@ export class FlashTrader extends StrategyTrader {
       bookTickers: engine.lastMarketSnapshot.bookTickers,
       feeRate,
       capitalUsdt: Math.max(10, engine.state.cashUsdt),
-      usdtCopRate: rate
+      usdtCopRate: rate,
+      profile: this.profileId
     });
 
     if (this.canTrade()) {
@@ -204,7 +216,8 @@ export class FlashTrader extends StrategyTrader {
       candles15mBySymbol,
       candles4hBySymbol,
       allowShort: Boolean(engine.state.settings.allowShort) && !this.isSpotOnlyMode(),
-      feeRate
+      feeRate,
+      profile: this.profileId
     });
   }
 
@@ -240,7 +253,8 @@ export class FlashTrader extends StrategyTrader {
           bookTickers: engine.lastMarketSnapshot.bookTickers,
           feeRate,
           capitalUsdt: Math.max(10, engine.state.cashUsdt),
-          usdtCopRate: rate
+          usdtCopRate: rate,
+          profile: this.profileId
         });
         this.arbMarket = arb;
 
@@ -266,7 +280,8 @@ export class FlashTrader extends StrategyTrader {
           candles5mBySymbol: this.cachedCandles5m,
           livePrices,
           btcBull: this.isBtcBullish(),
-          feeRate
+          feeRate,
+          profile: this.profileId
         });
         this.reboundMarket = { ...liveRebound, closedAt: now };
 
@@ -364,7 +379,8 @@ export class FlashTrader extends StrategyTrader {
       cashUsdt: Math.min(engine.state.cashUsdt, freeUsdt),
       maxOrderUsdt: engine.maxOrderUsdt(),
       allowShort: Boolean(allowShort),
-      isSpotMode: this.isSpotOnlyMode()
+      isSpotMode: this.isSpotOnlyMode(),
+      profile: this.profileId
     });
     if (!plan.length) return 0;
 
@@ -474,9 +490,50 @@ export class FlashTrader extends StrategyTrader {
     return Object.keys(this.state.vetoes || {}).filter((s) => this.state.vetoes[s] > now);
   }
 
+  recomputeCachedStatus() {
+    const feeRate = this.engine.getFeeRate();
+    const rate = this.engine.lastMarketSnapshot.colombia?.usdtCopRate || this.engine.state.referenceUsdtCopRate || 3500;
+    if (Object.keys(this.cachedCandles5m).length >= 4) {
+      const livePrices = {};
+      for (const [sym, b] of Object.entries(this.engine.lastMarketSnapshot.bookTickers)) {
+        if (b?.askPrice > 0) livePrices[sym] = b.askPrice;
+      }
+      this.reboundMarket = {
+        ...evaluateFlashRebound({
+          candles5mBySymbol: this.cachedCandles5m,
+          livePrices: Object.keys(livePrices).length ? livePrices : null,
+          btcBull: this.isBtcBullish(),
+          feeRate,
+          profile: this.profileId
+        }),
+        closedAt: Date.now()
+      };
+    }
+    this.arbMarket = evaluateLiveTriangularArb({
+      bookTickers: this.engine.lastMarketSnapshot.bookTickers,
+      feeRate,
+      capitalUsdt: Math.max(10, this.engine.state.cashUsdt),
+      usdtCopRate: rate,
+      profile: this.profileId
+    });
+  }
+
   status() {
+    const prof = this.profile;
     return {
       enabled: this.isEnabled(),
+      profile: prof.id,
+      profileLabel: prof.label,
+      profileShortLabel: prof.shortLabel,
+      slotSharePct: Math.round(prof.slotShare * 100),
+      profilesCatalog: Object.values(FLASH_PROFILES).map(({ id, label, shortLabel, slotShare, slots, defaultMaxDdPct }) => ({
+        id,
+        label,
+        shortLabel,
+        slotSharePct: Math.round(slotShare * 100),
+        slots,
+        defaultMaxDdPct
+      })),
       canTrade: this.canTrade(),
       isSpotOnly: this.isSpotOnlyMode(),
       allowShort: Boolean(this.engine.state.settings.allowShort) && !this.isSpotOnlyMode(),

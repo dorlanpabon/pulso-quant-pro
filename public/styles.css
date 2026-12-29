@@ -908,6 +908,65 @@ progress::-moz-progress-bar {
   --label-5: "Peor caída";
 }
 
+.flash-profile-form {
+  margin: 0;
+}
+
+.flash-radio-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(230px, 100%), 1fr));
+  gap: 0.6rem;
+}
+
+.radio-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.55rem;
+  padding: 0.6rem 0.75rem;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+}
+
+.radio-card:has(input:checked) {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--surface-alt));
+}
+
+.radio-card input[type="radio"] {
+  margin-block-start: 0.2rem;
+  inline-size: 1.05rem;
+  block-size: 1.05rem;
+  flex: none;
+}
+
+.radio-card label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  font-size: 0.81rem;
+  cursor: pointer;
+}
+
+.radio-card label span {
+  font-size: 0.75rem;
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.flash-mode-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+tr.flash-row-active th,
+tr.flash-row-active td {
+  background: color-mix(in srgb, var(--accent) 11%, var(--surface));
+}
+
 .flash-gears-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));

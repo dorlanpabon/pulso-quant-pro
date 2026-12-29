@@ -272,3 +272,25 @@ test('LIVE_SPOT con dinero real: Turbo Flash compra, coloca stop nativo del 8.5%
   await engine.resumeStrategy();
   assert.equal(engine.flash.status().paused, null);
 });
+
+test('Selector de 3 Modos (Shield 25% · Balanced 33% · Apex 72%): Apex dispara más rápido y concentra mayor capital 1x', async (t) => {
+  // Caída rápida moderada (-1.65% mediana, SOL -2.35%): Escudo Conservador espera (-2.05%), Apex Agresivo 1x (-1.50%) entra y asigna 72%
+  const { engine: shieldEng, close5m: closeShield } = await setupFlash(t, { usdt: 100 });
+  await shieldEng.updateSettings({ flashProfile: 'shield' });
+  assert.equal(shieldEng.flash.status().slotSharePct, 25);
+  assert.equal(shieldEng.flash.status().maxDrawdownPct, 12);
+  closeShield({ BTCUSDT: 98.4, ETHUSDT: 98.3, SOLUSDT: 97.5, XRPUSDT: 97.8, ADAUSDT: 98.5, LINKUSDT: 98.3 });
+  await shieldEng.runFlashCycle();
+  assert.equal(shieldEng.state.positions.length, 0, 'Escudo Conservador filtra sacudidas suaves');
+
+  const { engine: apexEng, close5m: closeApex } = await setupFlash(t, { usdt: 100 });
+  const totalEq = apexEng.computePortfolioSummary().totalEquityUsdt;
+  await apexEng.updateSettings({ flashProfile: 'apex' });
+  assert.equal(apexEng.flash.status().slotSharePct, 72);
+  assert.equal(apexEng.flash.status().maxDrawdownPct, 20);
+  closeApex({ BTCUSDT: 98.4, ETHUSDT: 98.3, SOLUSDT: 97.2, XRPUSDT: 97.6, ADAUSDT: 98.5, LINKUSDT: 98.3 });
+  await apexEng.runFlashCycle();
+  assert.ok(apexEng.state.positions.length >= 1, 'Apex Agresivo 1x captura la oportunidad rápida');
+  const firstPos = apexEng.state.positions[0];
+  assert.ok(Math.abs(firstPos.costBasisUsdt - totalEq * 0.72) < 0.5, `asigna 72% compuesto 1x (${firstPos.costBasisUsdt} vs ${totalEq * 0.72})`);
+});

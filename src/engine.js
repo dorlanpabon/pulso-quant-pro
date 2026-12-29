@@ -27,7 +27,7 @@ import { TREND_STRATEGY_ID, TREND_SYMBOL } from './trend.js';
 import { TrendTrader, createTrendState } from './trend-trader.js';
 import { CANDLE_MS, REBOUND_STRATEGY_ID } from './rebound.js';
 import { ReboundTrader, createReboundState } from './rebound-trader.js';
-import { FLASH_CANDLE_MS, FLASH_STRATEGY_ID } from './flash.js';
+import { FLASH_CANDLE_MS, FLASH_PROFILE_IDS, FLASH_STRATEGY_ID, getFlashProfile } from './flash.js';
 import { FlashTrader, createFlashState } from './flash-trader.js';
 
 const DEFAULT_DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -1664,6 +1664,15 @@ export class PulsoQuantEngine {
     }
     if (changesMode) s.mode = patch.mode;
     if (changesEngine) s.strategyEngine = patch.strategyEngine;
+    if (FLASH_PROFILE_IDS.includes(patch.flashProfile) && patch.flashProfile !== s.flashProfile) {
+      s.flashProfile = patch.flashProfile;
+      const prof = getFlashProfile(patch.flashProfile);
+      if (!patch.riskGuards?.flashMaxDrawdownPct) {
+        s.riskGuards.flashMaxDrawdownPct = prof.defaultMaxDdPct;
+      }
+      this.flash.recomputeCachedStatus();
+      this.logEvent('FLASH', `Modo Turbo Flash cambiado a ${prof.label} (freno de cartera: -${s.riskGuards.flashMaxDrawdownPct}%).`);
+    }
     if (patch.strategyId && STRATEGIES[patch.strategyId]) s.strategyId = patch.strategyId;
     if (TIMEFRAMES.includes(patch.interval)) s.interval = patch.interval;
     if (['standard', 'bnb_discount'].includes(patch.feeTier)) s.feeTier = patch.feeTier;
@@ -2135,6 +2144,7 @@ function migrateOrDefaultState(loaded, capitalCop, rate) {
 function adoptNewStrategies(state, loaded) {
   const { settings } = state;
   state.flash = { ...createFlashState(), ...(state.flash || {}) };
+  if (!FLASH_PROFILE_IDS.includes(settings.flashProfile)) settings.flashProfile = 'balanced';
   settings.riskGuards = { ...createDefaultState().settings.riskGuards, ...settings.riskGuards };
   if (settings.feeTier === 'zero_maker') settings.feeTier = 'standard'; // las órdenes van a mercado: esa tarifa no aplica
   if (settings.mode === 'LIVE_FUTURES_1X' && state.positions.length === 0) settings.mode = 'PAPER_PRO';
@@ -2187,6 +2197,7 @@ function createDefaultState(capitalCop = 150000, usdtCopRate = 3520) {
     settings: {
       mode: 'PAPER_PRO',
       strategyEngine: REBOUND_STRATEGY_ID,
+      flashProfile: 'balanced',
       strategyId: 'omega_autonomous_v6',
       interval: '1h',
       feeTier: 'bnb_discount',

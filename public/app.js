@@ -410,9 +410,21 @@ function renderFlash(flash) {
   card.hidden = !flash?.enabled;
   if (card.hidden) return;
 
+  const profId = flash.profile || state.dashboard?.settings?.flashProfile || 'balanced';
+  const profShort = flash.profileShortLabel || 'TURBO EQUILIBRADO';
   const dirLabel = flash.allowShort ? 'COMPRA LONG + VENTA SHORT 1X + ARBITRAJE' : 'COMPRA RÁPIDA SPOT + ARBITRAJE';
-  document.getElementById('flash-eyebrow').textContent = `TURBO FLASH v8.0 · ${dirLabel} · ${strategyMode(flash)}`;
+  document.getElementById('flash-eyebrow').textContent = `TURBO FLASH v8.1 · MODO ${profShort} · ${dirLabel} · ${strategyMode(flash)}`;
   renderStrategyAlert('flash', flash);
+
+  const radio = document.querySelector(`#flash-profile-form input[name="flashProfile"][value="${profId}"]`);
+  if (radio) radio.checked = true;
+  const activeNote = document.getElementById('flash-profile-active-note');
+  if (activeNote) {
+    activeNote.textContent = `Activo: ${flash.profileLabel || profShort} · Asigna hasta ${flash.slotSharePct || 33}% del capital por señal A+ (freno -${flash.maxDrawdownPct}%).`;
+  }
+  document.querySelectorAll('[data-flash-row]').forEach((tr) => {
+    tr.classList.toggle('flash-row-active', tr.getAttribute('data-flash-row') === profId);
+  });
 
   const held = (state.dashboard?.portfolio?.openPositions || []).filter((p) => p.strategyId === 'turbo_flash');
   const g1 = flash.reboundGear;
@@ -1363,6 +1375,28 @@ async function boot() {
   });
 
   document.getElementById('btn-flash-resume')?.addEventListener('click', handleResumeStrategy);
+  document.getElementById('flash-profile-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const chosen = document.querySelector('#flash-profile-form input[name="flashProfile"]:checked')?.value || 'apex';
+    const submitBtn = e.currentTarget.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      const res = await api('/api/settings', {
+        method: 'POST',
+        body: JSON.stringify({ flashProfile: chosen })
+      });
+      state.dashboard = res.dashboard;
+      await api('/api/scan', { method: 'POST', body: '{}' }).then((d) => {
+        state.dashboard = d;
+      }).catch(() => {});
+      renderDashboard();
+      showToast(`Modo actualizado: ${state.dashboard?.flash?.profileLabel || chosen}.`);
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  });
   document.getElementById('btn-trend-resume').addEventListener('click', handleResumeStrategy);
   document.getElementById('btn-rebound-resume').addEventListener('click', handleResumeStrategy);
   document.getElementById('btn-ai-thesis').addEventListener('click', handleAiThesis);

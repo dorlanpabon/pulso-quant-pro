@@ -16,6 +16,7 @@ import {
   evaluateFlashRebound,
   evaluateFlashSniper15m,
   evaluateLiveTriangularArb,
+  getFlashProfile,
   planFlashEntries
 } from './vendor/flash.js';
 
@@ -113,6 +114,7 @@ export class BrowserCloudEngine {
       settings: {
         mode: 'PAPER_PRO',
         strategyEngine: FLASH_STRATEGY_ID,
+        flashProfile: 'apex',
         strategyId: 'omega_autonomous_v6',
         interval: '5m',
         feeTier: 'bnb_discount',
@@ -480,22 +482,29 @@ export class BrowserCloudEngine {
     for (const [sym, b] of Object.entries(this.bookTickers)) {
       if (b?.askPrice > 0) livePrices[sym] = b.askPrice;
     }
+    const prof = getFlashProfile(this.state.settings.flashProfile || 'apex');
     const feeRate = this.getFeeRate();
-    const g1 = evaluateFlashRebound({ candles5mBySymbol: candles5m, livePrices, btcBull: true, feeRate });
+    const g1 = evaluateFlashRebound({ candles5mBySymbol: candles5m, livePrices, btcBull: true, feeRate, profile: prof.id });
     const g2 = evaluateFlashSniper15m({
       candles15mBySymbol: candles15m,
       candles4hBySymbol: this.candles4hBySymbol,
       allowShort: Boolean(this.state.settings.allowShort),
-      feeRate
+      feeRate,
+      profile: prof.id
     });
     const g3 = evaluateLiveTriangularArb({
       bookTickers: this.bookTickers,
       feeRate,
       capitalUsdt: Math.max(10, this.state.cashUsdt),
-      usdtCopRate: this.colombia.usdtCopRate
+      usdtCopRate: this.colombia.usdtCopRate,
+      profile: prof.id
     });
     return {
       enabled: (this.state.settings.strategyEngine || FLASH_STRATEGY_ID) === FLASH_STRATEGY_ID,
+      profile: prof.id,
+      profileLabel: prof.label,
+      profileShortLabel: prof.shortLabel,
+      slotSharePct: Math.round(prof.slotShare * 100),
       canTrade: Boolean(this.state.settings.autoPaperExecute),
       allowShort: Boolean(this.state.settings.allowShort),
       paused: null,
@@ -539,7 +548,8 @@ export class BrowserCloudEngine {
         equityUsdt: portfolio.totalEquityUsdt || 43.7,
         cashUsdt: this.state.cashUsdt,
         allowShort: Boolean(this.state.settings.allowShort),
-        isSpotMode: false
+        isSpotMode: false,
+        profile: this.state.settings.flashProfile || 'apex'
       });
       for (const item of plan) {
         if (this.state.positions.length >= maxPos) break;

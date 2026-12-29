@@ -1,14 +1,10 @@
 /**
- * TURBO FLASH BIDIRECCIONAL v8.0 (`turbo_flash`) — Módulo Puro Universal (Node + Browser Cloud 24/7):
- * Opera en segundos y minutos combinando 3 motores complementarios validados con comisiones reales:
- *  - Gear 1 (`FLASH_REBOUND_LONG` · Segundos/Minutos): Captura caídas sincronizadas rápidas (15m / 30m / 60m)
- *    en las 24 monedas más líquidas de Binance y cosecha el 85% al instante por tick WebSocket (`@bookTicker`)
- *    al recuperar el 44% de la caída + candado Ratchet Progresivo sobre el 15% restante.
- *  - Gear 2 (`FLASH_SNIPER_15M` · Bidireccional COMPRA LONG + VENTA SHORT 1x): En expansiones limpias sin ruido
- *    (`BTC CHOP <= 51` + Escudo `4h` obligatorio + `CVD` Order-Flow Taker), opera los 2 líderes más fuertes (`LONG`)
- *    o los 2 rezagados más débiles (`SHORT 1x`) con cosecha rápida del 80% en `0.68R` + Ratchet Progresivo.
- *  - Gear 3 (`FLASH_TRIANGULAR_ARB` · Milisegundos · 0% Exposición Direccional): Evalúa 20 ciclos triangulares Spot
- *    (`USDT → A → B → USDT`) en cada ráfaga `@bookTicker` descontando las 3 comisiones reales + margen de deslizamiento.
+ * TURBO FLASH BIDIRECCIONAL v8.1 (`turbo_flash`) — Módulo Puro Universal (Node + Browser Cloud 24/7):
+ * Incluye 3 Modos de Potencia y Riesgo calibrados sobre 138.240 velas reales de Binance (90 días, sin sesgo de futuro):
+ *  1) `shield`   — Escudo Conservador (25% por posición · gatillos estrictos · peor caída 90d: -6.52%).
+ *  2) `balanced` — Turbo Equilibrado (33% por posición · 3 slots · peor caída 90d: -5.57%).
+ *  3) `apex`     — Apex Agresivo 1x Compuesto (72% concentrado en la señal #1 A+ sin apalancamiento >1x · gatillos rápidos ·
+ *                  runner 28% hasta TP2 grande · +19.4% en 90d / PF 1.63 ciego · peor caída 90d: -10.64%).
  */
 
 import { computeIndicatorBundle } from './indicators.js';
@@ -20,42 +16,134 @@ export const FLASH_STRATEGY_ID = 'turbo_flash';
 export const FLASH_CANDLE_MS = 300_000;
 export const MIN_FLASH_SLOT_USDT = 8;
 
+export const FLASH_PROFILES = {
+  shield: {
+    id: 'shield',
+    label: 'Escudo Conservador (25% lote · Máx Protección)',
+    shortLabel: 'ESCUDO CONSERVADOR',
+    slots: 3,
+    opensPerCycle: 1,
+    slotShare: 0.25,
+    defaultMaxDdPct: 12,
+    windows: [
+      { candles: 3, minutes: 15, dropPct: 2.05 },
+      { candles: 6, minutes: 30, dropPct: 2.45 },
+      { candles: 12, minutes: 60, dropPct: 3.0 }
+    ],
+    minCoinDropPct: 2.7,
+    tp1Recovery: 0.4,
+    tp2Recovery: 0.74,
+    reboundTp1Fraction: 0.9,
+    reboundStopPct: 8.0,
+    sniper: {
+      topN: 2,
+      maxBtcChop: 50,
+      maxCoinChop: 48,
+      minAdx: 26,
+      slAtr: 2.5,
+      tp1R: 0.65,
+      tp2R: 2.4,
+      tp1Fraction: 0.85,
+      maxHoldMs: 6 * 3600_000,
+      maxCvdShort: 0.48,
+      minCvdLong: 0.525
+    },
+    arbMinNetPct: 0.06
+  },
+  balanced: {
+    id: 'balanced',
+    label: 'Turbo Equilibrado (33% lote · Alta Precisión)',
+    shortLabel: 'TURBO EQUILIBRADO',
+    slots: 3,
+    opensPerCycle: 2,
+    slotShare: 0.33,
+    defaultMaxDdPct: 16,
+    windows: [
+      { candles: 3, minutes: 15, dropPct: 1.75 },
+      { candles: 6, minutes: 30, dropPct: 2.1 },
+      { candles: 12, minutes: 60, dropPct: 2.6 }
+    ],
+    minCoinDropPct: 2.3,
+    tp1Recovery: 0.44,
+    tp2Recovery: 0.76,
+    reboundTp1Fraction: 0.85,
+    reboundStopPct: 8.5,
+    sniper: {
+      topN: 2,
+      maxBtcChop: 51,
+      maxCoinChop: 49,
+      minAdx: 25,
+      slAtr: 2.4,
+      tp1R: 0.68,
+      tp2R: 2.5,
+      tp1Fraction: 0.8,
+      maxHoldMs: 6 * 3600_000,
+      maxCvdShort: 0.485,
+      minCvdLong: 0.52
+    },
+    arbMinNetPct: 0.06
+  },
+  apex: {
+    id: 'apex',
+    label: 'Apex Agresivo 1x (72% Compuesto · Alta Rotación)',
+    shortLabel: 'APEX AGRESIVO 1X',
+    slots: 2,
+    opensPerCycle: 2,
+    slotShare: 0.72,
+    defaultMaxDdPct: 20,
+    windows: [
+      { candles: 3, minutes: 15, dropPct: 1.5 },
+      { candles: 6, minutes: 30, dropPct: 1.85 },
+      { candles: 12, minutes: 60, dropPct: 2.3 }
+    ],
+    minCoinDropPct: 2.0,
+    tp1Recovery: 0.44,
+    tp2Recovery: 0.88,
+    reboundTp1Fraction: 0.72,
+    reboundStopPct: 9.0,
+    sniper: {
+      topN: 2,
+      maxBtcChop: 52.5,
+      maxCoinChop: 50.5,
+      minAdx: 24,
+      slAtr: 2.3,
+      tp1R: 0.72,
+      tp2R: 2.8,
+      tp1Fraction: 0.72,
+      maxHoldMs: 6 * 3600_000,
+      maxCvdShort: 0.49,
+      minCvdLong: 0.515
+    },
+    arbMinNetPct: 0.045
+  }
+};
+
+export const FLASH_PROFILE_IDS = Object.keys(FLASH_PROFILES);
+
+export function getFlashProfile(profileId = 'balanced') {
+  return FLASH_PROFILES[profileId] || FLASH_PROFILES.balanced;
+}
+
 export const FLASH = {
   coins: 24,
   slots: 3,
   opensPerCycle: 2,
-  bullScale: 0.78, // con BTC alcista en 1h/1d exige menos desplome para capturar sacudidas rápidas
-  windows: [
-    { candles: 3, minutes: 15, dropPct: 1.75 },
-    { candles: 6, minutes: 30, dropPct: 2.1 },
-    { candles: 12, minutes: 60, dropPct: 2.6 }
-  ],
-  minCoinDropPct: 2.3,
-  tp1Recovery: 0.44,
-  tp2Recovery: 0.76,
-  reboundTp1Fraction: 0.85,
-  reboundStopPct: 8.5, // stop estructural nativo en Binance (3.5x más ceñido que el 30% de panic_rebound)
+  bullScale: 0.78,
+  windows: FLASH_PROFILES.balanced.windows,
+  minCoinDropPct: FLASH_PROFILES.balanced.minCoinDropPct,
+  tp1Recovery: FLASH_PROFILES.balanced.tp1Recovery,
+  tp2Recovery: FLASH_PROFILES.balanced.tp2Recovery,
+  reboundTp1Fraction: FLASH_PROFILES.balanced.reboundTp1Fraction,
+  reboundStopPct: FLASH_PROFILES.balanced.reboundStopPct,
   reboundMaxHoldMs: 3.5 * 3600_000,
   vetoStopMs: 12 * 3600_000,
   manualVetoMs: 4 * 3600_000,
   winCooldownMs: 10 * 60_000,
   lossCooldownMs: 60 * 60_000,
-  sniper: {
-    topN: 2,
-    maxBtcChop: 51,
-    maxCoinChop: 49,
-    minAdx: 25,
-    slAtr: 2.4,
-    tp1R: 0.68,
-    tp2R: 2.5,
-    tp1Fraction: 0.8,
-    maxHoldMs: 6 * 3600_000,
-    maxCvdShort: 0.485,
-    minCvdLong: 0.52
-  },
+  sniper: FLASH_PROFILES.balanced.sniper,
   arb: {
     minNetProfitPct: 0.06,
-    maxSaneProfitPct: 1.5, // descarta pares congelados o precios simulados planos
+    maxSaneProfitPct: 1.5,
     slippageBufferPct: 0.03,
     cooldownMs: 45_000
   }
@@ -89,8 +177,7 @@ function roundPrice(v) {
 }
 
 /**
- * Gear 1: Evalúa sacudidas sincronizadas rápidas (15m / 30m / 60m) usando velas cerradas de 5m
- * o precios vivos `@bookTicker` (`livePrices`) para reaccionar en segundos sin esperar 5 minutos.
+ * Gear 1: Evalúa sacudidas sincronizadas rápidas (15m / 30m / 60m) según el modo activo (`shield`, `balanced`, `apex`).
  */
 export function evaluateFlashRebound({
   candles5mBySymbol = {},
@@ -98,15 +185,17 @@ export function evaluateFlashRebound({
   livePrices = null,
   btcBull = false,
   feeRate = 0.00075,
-  slippageRate = 0.0002
+  slippageRate = 0.0002,
+  profile = 'balanced'
 } = {}) {
+  const prof = getFlashProfile(profile);
   const scale = btcBull ? FLASH.bullScale : 1.0;
   const rt = 2 * feeRate + 2 * slippageRate;
   const entries = [];
 
   for (const [symbol, candles] of Object.entries(candles5mBySymbol)) {
     if (!Array.isArray(candles) || candles.length < 14) continue;
-    let lastIdx = openTime != null ? candles.findIndex((c) => c.openTime === openTime) : candles.length - 2;
+    const lastIdx = openTime != null ? candles.findIndex((c) => c.openTime === openTime) : candles.length - 2;
     if (lastIdx < 12) continue;
     const livePx = livePrices?.[symbol];
     const currentPrice = livePx > 0 ? livePx : candles[lastIdx].close;
@@ -114,7 +203,6 @@ export function evaluateFlashRebound({
   }
 
   const changeAt = (coin, count) => {
-    // Si evaluamos precio vivo intra-vela, `lastIdx` es la última cerrada (`t-1`), así que `count - 1` velas atrás da la ventana exacta
     const back = livePrices?.[coin.symbol] > 0 ? Math.max(1, count - 1) : count;
     const from = coin.candles[coin.lastIdx - back];
     if (!from || !(from.close > 0)) return null;
@@ -124,7 +212,7 @@ export function evaluateFlashRebound({
     return (coin.currentPrice / from.close - 1) * 100;
   };
 
-  const windows = FLASH.windows.map(({ candles, minutes, dropPct }) => {
+  const windows = prof.windows.map(({ candles, minutes, dropPct }) => {
     const reqDrop = round4(dropPct * scale);
     const changes = entries.map((c) => changeAt(c, candles)).filter((v) => v !== null);
     const marketPct = changes.length > Math.max(2, entries.length / 2) ? round4(median(changes)) : null;
@@ -133,7 +221,7 @@ export function evaluateFlashRebound({
   });
 
   const activeWindows = windows.filter((w) => w.triggered);
-  const minCoinReq = round4(FLASH.minCoinDropPct * (btcBull ? 0.88 : 1.0));
+  const minCoinReq = round4(prof.minCoinDropPct * (btcBull ? 0.88 : 1.0));
 
   const nearestCoins = entries
     .map((coin) => {
@@ -158,12 +246,12 @@ export function evaluateFlashRebound({
       const slice = coin.candles.slice(Math.max(0, coin.lastIdx - maxLook), coin.lastIdx + 1);
       const recentHigh = Math.max(coin.currentPrice, ...slice.map((c) => c.high));
       const dropDist = recentHigh - coin.currentPrice;
-      const tp1Dist = dropDist * FLASH.tp1Recovery;
-      const tp2Dist = dropDist * FLASH.tp2Recovery;
+      const tp1Dist = dropDist * prof.tp1Recovery;
+      const tp2Dist = dropDist * prof.tp2Recovery;
       if (tp1Dist / coin.currentPrice < rt * 2.8) continue;
 
       const entry = coin.currentPrice;
-      const stopLoss = roundPrice(entry * (1 - FLASH.reboundStopPct / 100));
+      const stopLoss = roundPrice(entry * (1 - prof.reboundStopPct / 100));
       candidates.push({
         symbol: coin.symbol,
         side: 'LONG',
@@ -174,18 +262,19 @@ export function evaluateFlashRebound({
         tp1: roundPrice(entry + tp1Dist),
         tp2: roundPrice(entry + tp2Dist),
         stopLoss,
-        tp1Fraction: FLASH.reboundTp1Fraction,
+        tp1Fraction: prof.reboundTp1Fraction,
         initialRiskDist: roundPrice(dropDist * 0.6),
         trailAtrMult: 1.9,
         maxHoldMs: FLASH.reboundMaxHoldMs,
         score: round4(130 + Math.abs(dropPct) * 15),
-        reason: `Flash Rebound LONG: cayó ${Math.abs(dropPct).toFixed(2)}% con barrido sincronizado del mercado (cosecha Tick 85% en $${roundPrice(entry + tp1Dist)}).`
+        reason: `[${prof.shortLabel}] Flash Rebound LONG: cayó ${Math.abs(dropPct).toFixed(2)}% con barrido del mercado (cosecha Tick ${Math.round(prof.reboundTp1Fraction * 100)}% en $${roundPrice(entry + tp1Dist)}).`
       });
     }
     candidates.sort((a, b) => b.score - a.score);
   }
 
   return {
+    profile: prof.id,
     triggered: activeWindows.length > 0,
     btcBull,
     coinsEvaluated: entries.length,
@@ -211,8 +300,7 @@ function getLastClosed4h(bars4h, bundle4h, ts) {
 }
 
 /**
- * Gear 2: Francotirador Bidireccional (`COMPRA LONG` + `VENTA SHORT 1x`) en velas de 15m cerradas
- * con escudo obligatorio 4h, filtro anti-ruido `CHOP <= 51` y confirmación Order-Flow Taker `CVD`.
+ * Gear 2: Francotirador Bidireccional (`COMPRA LONG` + `VENTA SHORT 1x`) en 15m + escudo 4h según el modo activo.
  */
 export function evaluateFlashSniper15m({
   candles15mBySymbol = {},
@@ -220,14 +308,18 @@ export function evaluateFlashSniper15m({
   allowShort = true,
   feeRate = 0.0005,
   slippageRate = 0.0002,
+  profile = 'balanced',
   nowMs = Date.now()
 } = {}) {
+  const prof = getFlashProfile(profile);
+  const snp = prof.sniper;
   const syms = Object.keys(candles15mBySymbol).filter(
     (s) => s !== 'PAXGUSDT' && Array.isArray(candles15mBySymbol[s]) && candles15mBySymbol[s].length >= 210
   );
   if (syms.length < 4 || !candles15mBySymbol.BTCUSDT) {
     return {
       ready: false,
+      profile: prof.id,
       regime: 'SINCRONIZANDO',
       btcChop14: null,
       leaders: [],
@@ -260,7 +352,7 @@ export function evaluateFlashSniper15m({
       if (cl > e50 && e20 >= e50) bullCnt++;
       if (cl < e50 && e20 <= e50) bearCnt++;
     }
-    const base48 = arr[Math.max(0, idx - 48)].close; // 12 horas en 15m
+    const base48 = arr[Math.max(0, idx - 48)].close;
     const atrPct = Math.max(0.002, curAtr / cl);
     rs[s] = base48 > 0 ? (cl / base48 - 1) / atrPct : 0;
 
@@ -270,8 +362,8 @@ export function evaluateFlashSniper15m({
   }
 
   const ranked = [...syms].sort((a, b) => rs[b] - rs[a]);
-  const topLeaders = new Set(ranked.slice(0, FLASH.sniper.topN));
-  const botLaggards = new Set(ranked.slice(-FLASH.sniper.topN));
+  const topLeaders = new Set(ranked.slice(0, snp.topN));
+  const botLaggards = new Set(ranked.slice(-snp.topN));
 
   const btcIdx = idxBySym.BTCUSDT;
   const btcClose = candles15mBySymbol.BTCUSDT[btcIdx].close;
@@ -282,13 +374,13 @@ export function evaluateFlashSniper15m({
   const globalBear = bearCnt >= minBreadth && btcClose < btcE50;
 
   let regime = 'NEUTRO_FILTRANDO_RUIDO';
-  if (btcChop <= FLASH.sniper.maxBtcChop && globalBull) regime = 'IMPULSO_ALCISTA_LONG';
-  else if (btcChop <= FLASH.sniper.maxBtcChop && globalBear) regime = 'CASCADA_BAJISTA_SHORT';
+  if (btcChop <= snp.maxBtcChop && globalBull) regime = 'IMPULSO_ALCISTA_LONG';
+  else if (btcChop <= snp.maxBtcChop && globalBear) regime = 'CASCADA_BAJISTA_SHORT';
 
   const rt = 2 * feeRate + 2 * slippageRate;
   const candidates = [];
 
-  if (btcChop <= FLASH.sniper.maxBtcChop && (globalBull || globalBear)) {
+  if (btcChop <= snp.maxBtcChop && (globalBull || globalBear)) {
     for (const s of syms) {
       const arr = candles15mBySymbol[s];
       const i = idxBySym[s];
@@ -304,7 +396,7 @@ export function evaluateFlashSniper15m({
       const curAdx = b.adx14[i];
       const r14 = b.rsi14[i];
       const sChop = b.chop14?.[i] ?? 55;
-      if (!curAtr || !e200 || !curAdx || sChop > FLASH.sniper.maxCoinChop) continue;
+      if (!curAtr || !e200 || !curAdx || sChop > snp.maxCoinChop) continue;
 
       const ts = c.closeTime ?? c.openTime;
       const h4 = getLastClosed4h(candles4hBySymbol[s], bundles4h[s], ts);
@@ -319,7 +411,6 @@ export function evaluateFlashSniper15m({
       const slopeAtr = (e50 - (b.ema50[i - 5] ?? e50)) / curAtr;
       const sepAtr = Math.abs(e20 - e50) / curAtr;
 
-      // VENTA RÁPIDA (SHORT 1x): Fallo de rebote a EMA20 en los 2 rezagados más débiles con 4h Bajista
       const htfBear = h4.close < h4.e50 && h4.e20 <= h4.e50 && (!h4.e200 || h4.e50 < h4.e200);
       const pullBear = (prev.high >= (b.ema20[i - 1] ?? e20) * 0.997 || c.high >= e20 * 0.998) && prev.high < e50 * 1.006;
       if (
@@ -327,7 +418,7 @@ export function evaluateFlashSniper15m({
         globalBear &&
         htfBear &&
         botLaggards.has(s) &&
-        curAdx >= FLASH.sniper.minAdx &&
+        curAdx >= snp.minAdx &&
         e20 < e50 &&
         e50 < e200 &&
         slopeAtr < -0.18 &&
@@ -336,11 +427,11 @@ export function evaluateFlashSniper15m({
         cl < e20 &&
         cl < prev.low &&
         c.close < c.open &&
-        cvd3 <= FLASH.sniper.maxCvdShort &&
+        cvd3 <= snp.maxCvdShort &&
         r14 > 34
       ) {
-        const risk = Math.max(cl * 0.013, FLASH.sniper.slAtr * curAtr);
-        const tp1Dist = risk * FLASH.sniper.tp1R;
+        const risk = Math.max(cl * 0.013, snp.slAtr * curAtr);
+        const tp1Dist = risk * snp.tp1R;
         if (tp1Dist / cl >= rt * 2.8) {
           candidates.push({
             symbol: s,
@@ -349,27 +440,26 @@ export function evaluateFlashSniper15m({
             barOpenTime: c.openTime,
             entryPrice: roundPrice(cl),
             tp1: roundPrice(cl - tp1Dist),
-            tp2: roundPrice(cl - risk * FLASH.sniper.tp2R),
+            tp2: roundPrice(cl - risk * snp.tp2R),
             stopLoss: roundPrice(cl + risk),
-            tp1Fraction: FLASH.sniper.tp1Fraction,
+            tp1Fraction: snp.tp1Fraction,
             initialRiskDist: roundPrice(risk),
             trailAtrMult: 2.0,
-            maxHoldMs: FLASH.sniper.maxHoldMs,
+            maxHoldMs: snp.maxHoldMs,
             score: round4(118 + Math.abs(rs[s]) * 8 + curAdx),
-            reason: `Flash Sniper SHORT 1x (${s.replace('USDT', '')} Top-2 Débil · 4h Bajista · CVD Venta ${((1 - cvd3) * 100).toFixed(1)}% · Cosecha Tick 80% en 0.68R).`
+            reason: `[${prof.shortLabel}] Flash Sniper SHORT 1x (${s.replace('USDT', '')} Top-2 Débil · 4h Bajista · CVD Venta ${((1 - cvd3) * 100).toFixed(1)}%).`
           });
         }
       }
 
-      // COMPRA DE IMPULSO (LONG): Pullback limpio a EMA20 en los 2 líderes más fuertes con 4h Alcista
       const htfBull = h4.close > h4.e50 && h4.e20 >= h4.e50 && (!h4.e200 || h4.e50 > h4.e200);
       const pullBull = (prev.low <= (b.ema20[i - 1] ?? e20) * 1.003 || c.low <= e20 * 1.002) && prev.low > e50 * 0.994;
       if (
         globalBull &&
         htfBull &&
         topLeaders.has(s) &&
-        sChop <= FLASH.sniper.maxCoinChop - 1 &&
-        curAdx >= FLASH.sniper.minAdx + 1 &&
+        sChop <= snp.maxCoinChop - 1 &&
+        curAdx >= snp.minAdx + 1 &&
         e20 > e50 &&
         e50 > e200 &&
         slopeAtr > 0.18 &&
@@ -378,11 +468,11 @@ export function evaluateFlashSniper15m({
         cl > e20 &&
         cl > prev.high &&
         c.close > c.open &&
-        cvd3 >= FLASH.sniper.minCvdLong &&
+        cvd3 >= snp.minCvdLong &&
         r14 < 66
       ) {
-        const risk = Math.max(cl * 0.013, FLASH.sniper.slAtr * curAtr);
-        const tp1Dist = risk * FLASH.sniper.tp1R;
+        const risk = Math.max(cl * 0.013, snp.slAtr * curAtr);
+        const tp1Dist = risk * snp.tp1R;
         if (tp1Dist / cl >= rt * 2.8) {
           candidates.push({
             symbol: s,
@@ -391,14 +481,14 @@ export function evaluateFlashSniper15m({
             barOpenTime: c.openTime,
             entryPrice: roundPrice(cl),
             tp1: roundPrice(cl + tp1Dist),
-            tp2: roundPrice(cl + risk * FLASH.sniper.tp2R),
+            tp2: roundPrice(cl + risk * snp.tp2R),
             stopLoss: roundPrice(cl - risk),
-            tp1Fraction: FLASH.sniper.tp1Fraction,
+            tp1Fraction: snp.tp1Fraction,
             initialRiskDist: roundPrice(risk),
             trailAtrMult: 2.0,
-            maxHoldMs: FLASH.sniper.maxHoldMs,
+            maxHoldMs: snp.maxHoldMs,
             score: round4(115 + rs[s] * 8 + curAdx),
-            reason: `Flash Sniper LONG (${s.replace('USDT', '')} Top-2 Líder · 4h Alcista · CVD Compra ${(cvd3 * 100).toFixed(1)}% · Cosecha Tick 80% en 0.68R).`
+            reason: `[${prof.shortLabel}] Flash Sniper LONG (${s.replace('USDT', '')} Top-2 Líder · 4h Alcista · CVD Compra ${(cvd3 * 100).toFixed(1)}%).`
           });
         }
       }
@@ -408,6 +498,7 @@ export function evaluateFlashSniper15m({
 
   return {
     ready: true,
+    profile: prof.id,
     regime,
     btcChop14: btcChop,
     bullCount: bullCnt,
@@ -421,14 +512,16 @@ export function evaluateFlashSniper15m({
 
 /**
  * Gear 3: Escáner Sub-Segundo de Arbitraje Triangular Spot (3 patas atómicas en memoria `< 0.2ms`).
- * Descuenta las 3 comisiones reales `(1 - feeRate)^3` y un colchón de deslizamiento (`0.03%`).
  */
 export function evaluateLiveTriangularArb({
   bookTickers = {},
   feeRate = 0.00075,
   capitalUsdt = 44,
-  usdtCopRate = 3500
+  usdtCopRate = 3500,
+  profile = 'balanced'
 } = {}) {
+  const prof = getFlashProfile(profile);
+  const minNet = prof.arbMinNetPct ?? FLASH.arb.minNetProfitPct;
   const feeMult3 = (1 - feeRate) ** 3;
   const slipMult = 1 - FLASH.arb.slippageBufferPct / 100;
   const routes = [];
@@ -439,7 +532,6 @@ export function evaluateLiveTriangularArb({
     const tC = bookTickers[r.cross];
     if (!tA?.askPrice || !tA?.bidPrice || !tB?.askPrice || !tB?.bidPrice || !tC?.askPrice || !tC?.bidPrice) continue;
 
-    // Ciclo Directo: USDT -> A (Ask) -> B (Ask en B/A) -> USDT (Bid en B/USDT)
     const grossFwd = (1 / tA.askPrice) * (1 / tC.askPrice) * tB.bidPrice;
     const netFwdPct = (grossFwd * feeMult3 * slipMult - 1) * 100;
     if (Math.abs((grossFwd - 1) * 100) <= FLASH.arb.maxSaneProfitPct + 0.8) {
@@ -451,11 +543,10 @@ export function evaluateLiveTriangularArb({
         netProfitPct: round4(netFwdPct),
         netUsdt: round4((capitalUsdt * netFwdPct) / 100),
         netCop: Math.round(((capitalUsdt * netFwdPct) / 100) * usdtCopRate * 100) / 100,
-        isActionable: netFwdPct >= FLASH.arb.minNetProfitPct && netFwdPct <= FLASH.arb.maxSaneProfitPct
+        isActionable: netFwdPct >= minNet && netFwdPct <= FLASH.arb.maxSaneProfitPct
       });
     }
 
-    // Ciclo Inverso: USDT -> B (Ask) -> A (Bid en B/A) -> USDT (Bid en A/USDT)
     const grossRev = (1 / tB.askPrice) * tC.bidPrice * tA.bidPrice;
     const netRevPct = (grossRev * feeMult3 * slipMult - 1) * 100;
     if (Math.abs((grossRev - 1) * 100) <= FLASH.arb.maxSaneProfitPct + 0.8) {
@@ -467,7 +558,7 @@ export function evaluateLiveTriangularArb({
         netProfitPct: round4(netRevPct),
         netUsdt: round4((capitalUsdt * netRevPct) / 100),
         netCop: Math.round(((capitalUsdt * netRevPct) / 100) * usdtCopRate * 100) / 100,
-        isActionable: netRevPct >= FLASH.arb.minNetProfitPct && netRevPct <= FLASH.arb.maxSaneProfitPct
+        isActionable: netRevPct >= minNet && netRevPct <= FLASH.arb.maxSaneProfitPct
       });
     }
   }
@@ -475,6 +566,7 @@ export function evaluateLiveTriangularArb({
   routes.sort((a, b) => b.netProfitPct - a.netProfitPct);
   const actionable = routes.filter((x) => x.isActionable);
   return {
+    minNetProfitPct: minNet,
     totalScanned: routes.length,
     actionableCount: actionable.length,
     bestRoute: routes[0] || null,
@@ -483,7 +575,7 @@ export function evaluateLiveTriangularArb({
 }
 
 /**
- * Planifica las entradas de este ciclo respetando slots, enfriamientos, vetos, mínimos de Binance y modo Spot/Bidireccional.
+ * Planifica las entradas según el perfil (`shield`: 25%, `balanced`: 33%, `apex`: 72% compuesto 1x sin apalancamiento).
  */
 export function planFlashEntries({
   candidates = [],
@@ -495,23 +587,24 @@ export function planFlashEntries({
   cashUsdt = 44,
   maxOrderUsdt = Infinity,
   allowShort = true,
-  isSpotMode = false
+  isSpotMode = false,
+  profile = 'balanced'
 } = {}) {
-  const maxSlots = Math.max(1, Math.min(FLASH.slots, Math.floor(equityUsdt / MIN_FLASH_SLOT_USDT)));
+  const prof = getFlashProfile(profile);
+  const maxSlots = Math.max(1, Math.min(prof.slots, Math.floor(equityUsdt / MIN_FLASH_SLOT_USDT)));
   const heldSet = new Set(openPositions.map((p) => p.symbol));
   const vetoSet = new Set(vetoedSymbols);
   const plan = [];
   let remainingCash = cashUsdt;
 
   for (const cand of candidates) {
-    if (plan.length >= FLASH.opensPerCycle || openPositions.length + plan.length >= maxSlots) break;
+    if (plan.length >= prof.opensPerCycle || openPositions.length + plan.length >= maxSlots) break;
     if (heldSet.has(cand.symbol) || vetoSet.has(cand.symbol)) continue;
     if (cand.side === 'SHORT' && (!allowShort || isSpotMode)) continue;
     if ((cooldowns[cand.symbol] || 0) > now) continue;
 
-    const freeSlots = Math.max(1, maxSlots - (openPositions.length + plan.length));
-    const slotBudget = Math.min(equityUsdt / maxSlots, (remainingCash / freeSlots) * 0.96);
-    const usdt = Math.min(remainingCash * 0.96, slotBudget, maxOrderUsdt);
+    const targetShareUsdt = equityUsdt * prof.slotShare;
+    const usdt = Math.min(remainingCash * 0.95, targetShareUsdt, maxOrderUsdt);
     if (usdt < MIN_FLASH_SLOT_USDT) continue;
 
     plan.push({ ...cand, usdt: round4(usdt) });

@@ -70,6 +70,30 @@
       </div>
       <p id="flash-alert" class="warning-box" role="status" hidden></p>
 
+      <form id="flash-profile-form" action="./api/settings" method="POST" aria-labelledby="flash-profile-legend" class="flash-profile-form">
+        <fieldset class="fieldset-box flash-mode-fieldset">
+          <legend id="flash-profile-legend">Modo de Potencia y Riesgo (1x sin apalancamiento tóxico)</legend>
+          <div class="flash-radio-grid">
+            <div class="radio-card">
+              <input type="radio" id="flash-prof-shield" name="flashProfile" value="shield">
+              <label for="flash-prof-shield"><strong>1. Escudo Conservador</strong> <span>25% por orden · Gatillo estricto · Freno -12%</span></label>
+            </div>
+            <div class="radio-card">
+              <input type="radio" id="flash-prof-balanced" name="flashProfile" value="balanced">
+              <label for="flash-prof-balanced"><strong>2. Turbo Equilibrado</strong> <span>33% por orden · Balance precisión/rotación · Freno -16%</span></label>
+            </div>
+            <div class="radio-card">
+              <input type="radio" id="flash-prof-apex" name="flashProfile" value="apex" checked>
+              <label for="flash-prof-apex"><strong>3. Apex Agresivo 1x</strong> <span>72% compuesto en señal #1 A+ · Gatillo rápido + Runner · Freno -20%</span></label>
+            </div>
+          </div>
+          <div class="flash-mode-actions">
+            <span id="flash-profile-active-note" class="muted">Modo activo: sincronizando...</span>
+            <button type="submit" class="btn btn-sm btn-primary">Aplicar Modo</button>
+          </div>
+        </fieldset>
+      </form>
+
       <div class="flash-gears-grid">
         <article class="legend-card">
           <div class="legend-head">
@@ -99,43 +123,43 @@
           <caption id="flash-audit-caption" class="sr-only">Validación empírica de Turbo Flash Dual-Gear con comisiones reales de Binance</caption>
           <thead>
             <tr>
-              <th scope="col">Validación con datos reales de Binance</th>
+              <th scope="col">Comparativa de Modos (90 días · 138.240 velas reales 15m + 4h)</th>
               <th scope="col">Operaciones</th>
               <th scope="col">Aciertos (Prueba Ciega)</th>
               <th scope="col">Profit Factor (Ciega)</th>
-              <th scope="col">Ganancia Neta COP</th>
+              <th scope="col">Neto sobre $150.000 COP</th>
               <th scope="col">Peor caída</th>
             </tr>
           </thead>
           <tbody>
-            <tr>
-              <th scope="row">90 días (138.240 velas 15m + 4h · 0.05% fee + 0.02% slip · LONG + SHORT)</th>
+            <tr data-flash-row="shield">
+              <th scope="row">1. Escudo Conservador (25% lote · Freno -12%)</th>
+              <td>56 (41 LONG · 15 SHORT)</td>
+              <td>71.4% (<strong>74.1% ciega</strong>)</td>
+              <td>1.53 (<strong>1.48 ciega</strong>)</td>
+              <td class="text-ok">+$10.297 COP (+6.9%)</td>
+              <td>-6.52%</td>
+            </tr>
+            <tr data-flash-row="balanced">
+              <th scope="row">2. Turbo Equilibrado (33% lote · Freno -16%)</th>
               <td>54 (39 LONG · 15 SHORT)</td>
               <td>72.2% (<strong>76.0% ciega</strong>)</td>
               <td>2.07 (<strong>2.53 ciega</strong>)</td>
               <td class="text-ok">+$20.397 COP (+13.6%)</td>
               <td>-5.57%</td>
             </tr>
-            <tr>
-              <th scope="row">90 días Estrés Spot BNB (0.075% fee + 0.03% slip)</th>
-              <td>55 (39 LONG · 16 SHORT)</td>
-              <td>69.1% (<strong>73.1% ciega</strong>)</td>
-              <td>1.79 (<strong>2.05 ciega</strong>)</td>
-              <td class="text-ok">+$16.770 COP (+11.2%)</td>
-              <td>-5.74%</td>
-            </tr>
-            <tr>
-              <th scope="row">21 días Intensivos (120.000 velas 5m · Gear 1 Cosecha Tick)</th>
-              <td>9 (frente a 0 del rebote clásico)</td>
-              <td>88.9% (<strong>75.0% ciega</strong>)</td>
-              <td>33.23 (<strong>9.13 ciega</strong>)</td>
-              <td class="text-ok">+$5.351 COP (+3.6%)</td>
-              <td>-1.27%</td>
+            <tr data-flash-row="apex">
+              <th scope="row">3. Apex Agresivo 1x (72% compuesto · Freno -20%)</th>
+              <td>73 (48 LONG · 25 SHORT)</td>
+              <td>67.1% (<strong>68.4% ciega</strong>)</td>
+              <td>1.63 (<strong>1.63 ciega</strong>)</td>
+              <td class="text-ok"><strong>+$29.129 COP (+19.4%)</strong></td>
+              <td>-10.64%</td>
             </tr>
           </tbody>
         </table>
       </div>
-      <p class="integrity-note">Evaluado sin sesgo de futuro (el Stop-Loss se verifica siempre antes que TP1/TP2 en cada vela). En <code>LIVE_SPOT</code> ejecuta compras rápidas con stop nativo del 8.5% en servidores de Binance; las ventas en corto (<code>SHORT 1x</code>) operan en simulación <code>PAPER_PRO</code> y <code>TESTNET_FUTURES</code>. El rendimiento pasado no garantiza ganancias futuras ni elimina el riesgo de pérdida.</p>
+      <p class="integrity-note"><strong>Por qué Apex Agresivo mantiene el filtro anti-ruido CHOP:</strong> al quitar el escudo CHOP para forzar 453 operaciones en 90 días («sobre-operar cada pocos minutos»), las comisiones reales de Binance convirtieron el resultado en <strong>-$28.539 a -$44.613 COP (-19% a -29.7%)</strong>. El monto en pesos depende de tu capital base (<code>+19.4%</code> en 90 días son <code>+$29.129 COP</code> sobre <code>$150.000</code>, o <code>+$194.190 COP</code> sobre <code>$1.000.000</code>, con riesgo real proporcional de caída temporal).</p>
     </section>
 
     <section id="rebound-card" class="card readiness-section" aria-labelledby="rebound-headline" hidden>
