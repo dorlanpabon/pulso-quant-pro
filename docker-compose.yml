@@ -11,4 +11,5 @@ services:
       - NODE_ENV=production
       - PORT=3847
       - HOST=0.0.0.0
+      - PULSO_PIN=${PULSO_PIN:-}
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}

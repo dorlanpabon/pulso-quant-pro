@@ -15,7 +15,10 @@ import {
   readPublicProductionUrl,
   isRemoteRequest,
   getClientIp,
+  isValidPin,
+  checkReadAuth,
   checkMutationAuth,
+  buildPinCookie,
   createRateLimiter,
   applySecurityHeaders
 } from './security.js';
@@ -51,6 +54,8 @@ export function createAppServer({ engine, productionPin = 'LOCALDEV', publicDir 
       const method = (req.method || 'GET').toUpperCase();
 
       if (pathname === '/api/stream' && method === 'GET') {
+        const auth = checkReadAuth(req, productionPin);
+        if (!auth.allowed) return sendJson(res, auth.status, { ok: false, requiresPin: true, error: auth.error });
         handleSseStream(req, res, engine);
         return;
       }
@@ -116,10 +121,6 @@ async function handleApiRequest({ req, res, pathname, method, url, engine, produ
     });
   }
 
-  if (method === 'GET' && pathname === '/api/production-readiness') {
-    return sendJson(res, 200, { ok: true, data: engine.getProductionReadiness() });
-  }
-
   if (method === 'GET' && pathname === '/api/production-info') {
     const remote = isRemoteRequest(req);
     const publicUrl = await readPublicProductionUrl(engine.dataDir);
@@ -140,13 +141,23 @@ async function handleApiRequest({ req, res, pathname, method, url, engine, produ
 
   if (method === 'POST' && pathname === '/api/auth/verify-pin') {
     const body = await readJsonBody(req);
-    const candidate = String(body.pin || req.headers['x-pulso-pin'] || '').trim().toUpperCase();
-    const valid = candidate === String(productionPin).trim().toUpperCase();
+    const valid = isValidPin(body.pin || req.headers['x-pulso-pin'], productionPin);
+    if (valid) res.setHeader('Set-Cookie', buildPinCookie(req, productionPin));
     return sendJson(res, valid ? 200 : 401, {
       ok: valid,
       data: { authorized: valid },
       error: valid ? null : 'PIN de Producción incorrecto.'
     });
+  }
+
+  // Todo lo demás muestra o mueve la cartera: desde fuera de este computador exige el PIN
+  const auth = method === 'GET' ? checkReadAuth(req, productionPin) : checkMutationAuth(req, productionPin);
+  if (!auth.allowed) {
+    return sendJson(res, auth.status, { ok: false, requiresPin: auth.requiresPin, error: auth.error });
+  }
+
+  if (method === 'GET' && pathname === '/api/production-readiness') {
+    return sendJson(res, 200, { ok: true, data: engine.getProductionReadiness() });
   }
 
   if (method === 'GET' && pathname === '/api/dashboard') {
@@ -199,14 +210,6 @@ async function handleApiRequest({ req, res, pathname, method, url, engine, produ
     });
     res.end(csv);
     return;
-  }
-
-  // Rutas de análisis / mutación: exigir PIN si el acceso viene por el túnel remoto HTTPS
-  if (method === 'POST') {
-    const auth = checkMutationAuth(req, productionPin);
-    if (!auth.allowed) {
-      return sendJson(res, 401, { ok: false, requiresPin: true, error: auth.error });
-    }
   }
 
   if (method === 'POST' && pathname === '/api/scan') {
@@ -276,6 +279,11 @@ async function handleApiRequest({ req, res, pathname, method, url, engine, produ
     return sendJson(res, 200, { ok: true, data: { closedCount: closed.length, dashboard: engine.getDashboardPayload() } });
   }
 
+  if (method === 'POST' && pathname === '/api/strategy/resume') {
+    await engine.resumeStrategy();
+    return sendJson(res, 200, { ok: true, data: engine.getDashboardPayload() });
+  }
+
   if (method === 'POST' && pathname === '/api/portfolio/reset') {
     const body = await readJsonBody(req);
     const dashboard = await engine.resetPortfolio(Number(body.capitalCop) || 150000);
@@ -303,7 +311,7 @@ async function handleApiRequest({ req, res, pathname, method, url, engine, produ
       useTestnet: Boolean(body.useTestnet),
       marketType: body.marketType || 'SPOT',
       pilotCapitalCop: body.pilotCapitalCop ? Number(body.pilotCapitalCop) : undefined,
-      testSymbol: body.testSymbol || 'SOLUSDT'
+      testSymbol: body.testSymbol || undefined
     });
     return sendJson(res, 200, { ok: true, data: result });
   }
@@ -379,10 +387,21 @@ function sendJson(res, status, payload) {
 // Arranque directo en producción (`node src/server.js`)
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const port = Number(process.env.PORT) || 3847;
-  const host = process.env.HOST || '0.0.0.0';
+  const host = process.env.HOST || '127.0.0.1';
+  // Windows deja abrir dos servidores en el mismo puerto: dos a la vez operarían la misma cartera
+  const isBusy = await fetch(`http://127.0.0.1:${port}/api/health`, { signal: AbortSignal.timeout(3000) }).then((r) => r.ok, () => false);
+  if (isBusy) {
+    console.error(`Ya hay un servidor de Pulso Quant activo en el puerto ${port}. Ciérralo antes de abrir otro.`);
+    process.exit(1);
+  }
   const engine = new PulsoQuantEngine();
-  await engine.init();
-  const productionPin = await loadOrCreateProductionPin(engine.dataDir);
+  try {
+    await engine.init();
+  } catch (err) {
+    console.error(err.message);
+    process.exit(1);
+  }
+  const productionPin = process.env.PULSO_PIN || (await loadOrCreateProductionPin(engine.dataDir));
 
   const hub = new BinanceRealtimeHub({
     onBookTick: (sym, tick) => {
@@ -397,20 +416,26 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 
   const server = createAppServer({ engine, productionPin });
   server.listen(port, host, () => {
-    console.log(`Pulso Quant Pro v3.0 (Tiempo Real) activo en http://localhost:${port}`);
-    engine
-      .scanMarketAndManage()
-      .then(() => {
-        hub.start();
-      })
-      .catch((err) => {
-        console.error('Aviso sincronización inicial:', err.message);
-        hub.start();
-      });
+    console.log(`Pulso Quant Pro v8.0 (Turbo Flash Bidireccional · Tiempo Real) activo en http://localhost:${port}`);
+    engine.runBackgroundScan().then(() => {
+      if (engine.flash?.state?.coins?.symbols?.length) {
+        hub.addBookSymbols(engine.flash.state.coins.symbols);
+      }
+      hub.start();
+    });
+    engine.startReboundClock();
+    engine.startFlashClock().then(() => {
+      if (engine.flash?.state?.coins?.symbols?.length) {
+        hub.addBookSymbols(engine.flash.state.coins.symbols);
+      }
+    });
 
     // Sincronización de respaldo (tasas Colombia TRM, Fear&Greed, Funding) cada 90s
     const backupTimer = setInterval(() => {
-      engine.scanMarketAndManage().catch(() => {});
+      engine.runBackgroundScan();
+      if (engine.flash?.state?.coins?.symbols?.length) {
+        hub.addBookSymbols(engine.flash.state.coins.symbols);
+      }
     }, 90_000);
     backupTimer.unref();
   });

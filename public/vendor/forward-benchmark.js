@@ -544,7 +544,7 @@ export function auditTradeLedger(closedTrades = [], initialCapitalCop = 150000, 
 }
 
 /**
- * SEMÁFORO INSTITUCIONAL DE 5 PUERTAS PARA HABILITAR DINERO REAL (`LIVE_SPOT` / `LIVE_FUTURES_1X`).
+ * SEMÁFORO DE 5 PUERTAS del laboratorio Omega. La tendencia BTC se mide aparte (trend.js).
  */
 export function evaluateProductionReadiness({
   closedTrades = [],
@@ -625,13 +625,9 @@ export function evaluateProductionReadiness({
   const passedCount = gates.filter((g) => g.passed).length;
   const readyForRealMoney = passedCount === gates.length;
 
-  const honestVerdict = readyForRealMoney
-    ? 'APTO PARA CAPITAL PILOTO REAL (1x SIN APALANCAMIENTO ALTO)'
-    : 'NO ACTIVAR DINERO REAL TODAVÍA — MANTENER EN VALIDACIÓN FORWARD (PAPER_PRO / TESTNET)';
+  const honestVerdict = readyForRealMoney ? 'OMEGA CUMPLE LAS 5 PUERTAS EN SIMULACIÓN' : 'OMEGA NO ESTÁ LISTO: SOLO SIMULACIÓN';
 
-  const honestExplanation = readyForRealMoney
-    ? 'Las 5 puertas institucionales están cumplidas con esperanza matemática positiva verificada tras comisiones reales. Si decides pasar a dinero real, inicia únicamente con capital piloto pequeño en Spot o Futures 1x y sin permiso de retiros.'
-    : `Veredicto honesto: el nuevo motor asimétrico v5 (sin martingala) ya supera las pruebas Walk-Forward y de Estrés históricas, pero aún lleva ${liveAudit.totalTrades}/${PRODUCTION_GATES_CONFIG.minForwardTrades} operaciones cerradas en tiempo real desde la corrección de asimetría. Mantén PAPER_PRO o TESTNET activo hasta completar las 30 operaciones en vivo con Profit Factor ≥ 1.25 antes de arriesgar dinero real.`;
+  const honestExplanation = `Omega lleva ${liveAudit.totalTrades} de ${PRODUCTION_GATES_CONFIG.minForwardTrades} operaciones simuladas. En las velas de 2021 a 2026 perdió dinero con comisiones reales (profit factor 0,84), así que no opera con dinero real aunque cumpla las puertas.`;
 
   return {
     evaluatedAt: new Date().toISOString(),

@@ -5,10 +5,20 @@
  */
 
 import { ALL_AUTONOMOUS_SYMBOLS, TIMEFRAMES } from './binance.js';
+import { FLASH_TRIANGULAR_ROUTES } from './flash.js';
+
+const DEFAULT_BOOK_ONLY_SYMBOLS = FLASH_TRIANGULAR_ROUTES.map((r) => r.cross);
 
 export class BinanceRealtimeHub {
-  constructor({ symbols = ALL_AUTONOMOUS_SYMBOLS, timeframes = TIMEFRAMES, onBookTick, onKline } = {}) {
+  constructor({
+    symbols = ALL_AUTONOMOUS_SYMBOLS,
+    bookOnlySymbols = DEFAULT_BOOK_ONLY_SYMBOLS,
+    timeframes = TIMEFRAMES,
+    onBookTick,
+    onKline
+  } = {}) {
     this.symbols = symbols;
+    this.bookOnlySymbols = new Set(bookOnlySymbols.filter((s) => !symbols.includes(s)));
     this.timeframes = timeframes;
     this.onBookTick = onBookTick || (() => {});
     this.onKline = onKline || (() => {});
@@ -36,8 +46,28 @@ export class BinanceRealtimeHub {
         streams.push(`${lower}@kline_${tf}`);
       }
     }
+    for (const sym of this.bookOnlySymbols) {
+      streams.push(`${sym.toLowerCase()}@bookTicker`);
+    }
     streams.push('usdtcop@bookTicker');
     return `wss://stream.binance.com:9443/stream?streams=${streams.join('/')}`;
+  }
+
+  addBookSymbols(extraSymbols = []) {
+    let added = false;
+    for (const sym of extraSymbols) {
+      if (!sym || this.symbols.includes(sym) || this.bookOnlySymbols.has(sym)) continue;
+      this.bookOnlySymbols.add(sym);
+      added = true;
+    }
+    if (added && !this.stopped && this.ws && this.ws.readyState === WebSocket.OPEN) {
+      try {
+        this.ws.close(); // reconecta automáticamente con los nuevos pares @bookTicker incluidos
+      } catch {
+        // noop
+      }
+    }
+    return added;
   }
 
   start() {

@@ -9,30 +9,10 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {
-  TRACKED_SYMBOLS,
-  TIER1_RADAR_GEMS,
-  ALL_AUTONOMOUS_SYMBOLS,
-  TIMEFRAMES,
-  fetchKlines,
-  fetchPaginatedKlines,
-  fetchMultiTimeframeKlines,
-  fetchBookTickers,
-  fetch24hTickers,
-  fetchFuturesContext,
-  fetchOpenInterestContext,
-  fetchColombiaMarketContext,
-  scanGlobalBinanceAlphaRadar,
-  scanTriangularArbitrage,
-  verifyBinanceCredentials,
-  submitSpotOrder,
-  submitFuturesOrder,
-  placeExchangeProtectiveStop,
-  cancelOpenSymbolOrders,
-  runBinancePreflightCheck
-} from './binance.js';
+import * as binance from './binance.js';
+import { TRACKED_SYMBOLS, TIER1_RADAR_GEMS, ALL_AUTONOMOUS_SYMBOLS, TIMEFRAMES, newClientOrderId } from './binance.js';
 import { STRATEGIES } from './strategies.js';
-import { computeIndicatorBundle } from './indicators.js';
+import { atr, computeIndicatorBundle } from './indicators.js';
 import { LEGENDS_CATALOG } from './legends.js';
 import { evaluateMultiTimeframeMatrix, generateExecutiveAiThesis } from './ai-brain.js';
 import { runTournament } from './backtest.js';
@@ -43,33 +23,66 @@ import {
   computeProgressiveRatchetStop
 } from './autonomous-omega.js';
 import { BINANCE_MIN_NOTIONAL_USDT, getEffectiveFeeRate } from './fees.js';
+import { TREND_STRATEGY_ID, TREND_SYMBOL } from './trend.js';
+import { TrendTrader, createTrendState } from './trend-trader.js';
+import { CANDLE_MS, REBOUND_STRATEGY_ID } from './rebound.js';
+import { ReboundTrader, createReboundState } from './rebound-trader.js';
+import { FLASH_CANDLE_MS, FLASH_STRATEGY_ID } from './flash.js';
+import { FlashTrader, createFlashState } from './flash-trader.js';
 
 const DEFAULT_DATA_DIR = path.resolve(process.cwd(), 'data');
-const VALID_MODES = ['PAPER_PRO', 'COPILOT', 'TESTNET_SPOT', 'TESTNET_FUTURES', 'LIVE_SPOT', 'LIVE_FUTURES_1X'];
+const LOCAL_MODES = ['PAPER_PRO', 'COPILOT'];
+const STRATEGY_ENGINES = [FLASH_STRATEGY_ID, REBOUND_STRATEGY_ID, TREND_STRATEGY_ID, 'omega'];
+const FUTURES_TAKER_FEE = 0.0005;
+const CASH_TOLERANCE_USDT = 0.01; // redondeos entre la cartera y el saldo de Binance
+const EXIT_RETRY_MS = 30_000;
+const MIN_ORDER_CAP_COP = 35_000; // unos $8 a $9: con menos no se puede abrir una posición con stop
+
+const isSpotExchange = (mode) => mode === 'TESTNET_SPOT' || mode === 'LIVE_SPOT';
+const isExchangeMode = (mode) => isSpotExchange(mode) || mode === 'TESTNET_FUTURES' || mode === 'LIVE_FUTURES_1X';
+const isRealMoney = (mode) => String(mode).startsWith('LIVE');
+/** La simulación, Testnet y el dinero real llevan cuentas aparte. */
+const ledgerOf = (mode) => (isRealMoney(mode) ? 'LIVE' : String(mode).startsWith('TESTNET') ? 'TESTNET' : 'PAPER');
+/** Lo que entra a la caja al cerrar `quantity`, antes de comisión. En corto, el margen más lo que bajó el precio. */
+const grossExitUsdt = (pos, quantity, price) => quantity * (pos.side === 'SHORT' ? 2 * pos.avgEntryPrice - price : price);
+
+const isPastStop = (pos, price) => Boolean(pos.stopLoss && price) && (pos.side === 'SHORT' ? price >= pos.stopLoss : price <= pos.stopLoss);
+const exchangeOf = (mode) => ({ useTestnet: mode.startsWith('TESTNET'), marketType: mode.includes('FUTURES') ? 'FUTURES' : 'SPOT' });
+
+function assertSafeKey(cred, mode) {
+  if (!cred.canTrade) {
+    throw new Error(`Tu API Key en ${cred.environment} no tiene habilitado el permiso de Trading.`);
+  }
+  if (!isRealMoney(mode)) return;
+  if (cred.withdrawCheckOk === false) {
+    throw new Error('No se pudo comprobar si tu API Key tiene permiso de retiros. Inténtalo de nuevo en unos minutos.');
+  }
+  if (cred.canWithdraw) {
+    throw new Error(
+      'BLOQUEO DE SEGURIDAD ANTI-ROBO: Tu API Key tiene «Enable Withdrawals» activo. Desactiva el permiso de Retiros en Binance antes de conectar dinero real.'
+    );
+  }
+}
+
+/** En Windows un antivirus o una copia de seguridad puede retener el archivo un instante. */
+async function retryIfBusy(task) {
+  for (const delay of [50, 250, 1000, 3000]) {
+    try {
+      return await task();
+    } catch (err) {
+      if (!['EBUSY', 'EPERM', 'EACCES'].includes(err.code)) throw err;
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+  return task();
+}
 
 export class PulsoQuantEngine {
   constructor({ dataDir = DEFAULT_DATA_DIR, marketClient = null } = {}) {
     this.dataDir = dataDir;
     this.statePath = path.join(dataDir, 'state.json');
     this.secretsPath = path.join(dataDir, 'secrets.json');
-    this.market = marketClient || {
-      fetchKlines,
-      fetchPaginatedKlines,
-      fetchMultiTimeframeKlines,
-      fetchBookTickers,
-      fetch24hTickers,
-      fetchFuturesContext,
-      fetchOpenInterestContext,
-      fetchColombiaMarketContext,
-      scanGlobalBinanceAlphaRadar,
-      scanTriangularArbitrage,
-      verifyBinanceCredentials,
-      submitSpotOrder,
-      submitFuturesOrder,
-      placeExchangeProtectiveStop,
-      cancelOpenSymbolOrders,
-      runBinancePreflightCheck
-    };
+    this.market = marketClient || binance;
 
     this.state = null;
     this.secrets = {
@@ -121,13 +134,21 @@ export class PulsoQuantEngine {
     this.dirtyTick = false;
     this.broadcastTimer = null;
     this.processingPositions = new Set();
+    this.exitRetryAt = new Map();
+    this.reportedProblems = new Map();
+    this.orderQueue = Promise.resolve();
+    this.saveQueue = Promise.resolve();
+    this.trend = new TrendTrader(this);
+    this.rebound = new ReboundTrader(this);
+    this.flash = new FlashTrader(this);
   }
 
   async init() {
     await fs.mkdir(this.dataDir, { recursive: true });
-    const loaded = await this.loadJson(this.statePath, null);
+    const loaded = await this.loadJson(this.statePath, 'la copia del guardado anterior es state.json.bak');
     this.state = migrateOrDefaultState(loaded, 150000, 3520);
-    const savedSecrets = await this.loadJson(this.secretsPath, null);
+    this.lastMarketSnapshot.colombia.usdtCopRate = this.state.referenceUsdtCopRate;
+    const savedSecrets = await this.loadJson(this.secretsPath, 'bórralo y vuelve a escribir tus llaves en Ajustes');
     if (savedSecrets) {
       this.secrets = { ...this.secrets, ...savedSecrets };
     }
@@ -235,57 +256,423 @@ export class PulsoQuantEngine {
     };
   }
 
-  async loadJson(filePath, fallback) {
+  /** Contenido guardado, o null si todavía no existe. Si no se puede leer se detiene: empezar de cero perdería la cartera. */
+  async loadJson(filePath, repairHint) {
     try {
-      const raw = await fs.readFile(filePath, 'utf8');
-      return JSON.parse(raw);
-    } catch {
-      return fallback;
+      return JSON.parse(await retryIfBusy(() => fs.readFile(filePath, 'utf8')));
+    } catch (err) {
+      if (err.code === 'ENOENT') return null;
+      throw new Error(`No se pudo leer ${filePath} (${err.message}). El servidor no arranca para no perder tus datos. Si el archivo está dañado, ${repairHint}.`);
     }
   }
 
-  async persistState() {
+  /** Llega completo al disco antes de reemplazar al anterior: un corte de luz no deja el archivo a medias. */
+  async writeJson(filePath, data) {
     await fs.mkdir(this.dataDir, { recursive: true });
-    const tmp = `${this.statePath}.tmp`;
-    await fs.writeFile(tmp, JSON.stringify(this.state, null, 2), 'utf8');
-    await fs.rename(tmp, this.statePath);
+    const tmp = `${filePath}.tmp`;
+    await fs.writeFile(tmp, JSON.stringify(data, null, 2), { encoding: 'utf8', flush: true });
+    await retryIfBusy(() => fs.rename(tmp, filePath));
   }
 
-  async persistSecrets() {
-    await fs.mkdir(this.dataDir, { recursive: true });
-    const tmp = `${this.secretsPath}.tmp`;
-    await fs.writeFile(tmp, JSON.stringify(this.secrets, null, 2), 'utf8');
-    await fs.rename(tmp, this.secretsPath);
+  /** Guarda de a una: dos escrituras a la vez pisarían el mismo archivo temporal. */
+  persistState() {
+    this.saveQueue = this.saveQueue
+      .catch(() => {})
+      .then(async () => {
+        await fs.copyFile(this.statePath, `${this.statePath}.bak`).catch(() => {}); // sin copia también se guarda
+        await this.writeJson(this.statePath, this.state);
+      });
+    return this.saveQueue;
   }
 
-  getFeeRate(symbol = '') {
-    if (this.state.settings.useSmartMaker !== false) {
-      const isFutures = String(this.state.settings.mode || '').includes('FUTURES');
-      if (!isFutures && symbol !== 'PAXGUSDT') {
-        // Pares Spot USDC/FDUSD con promoción oficial 0% Maker mediante orden LIMIT_MAKER Post-Only
-        return 0.0;
-      }
-      return isFutures ? 0.0002 : getEffectiveFeeRate(this.state.settings.feeTier, 'maker');
-    }
+  /** Las órdenes van de a una: dos ventas a la vez venderían dos veces el mismo saldo. */
+  withOrderLock(task) {
+    const run = this.orderQueue.then(task);
+    this.orderQueue = run.catch(() => {});
+    return run;
+  }
+
+  /** Registra y avisa de un problema una sola vez mientras siga siendo el mismo. */
+  async reportProblem(key, message) {
+    if (this.reportedProblems.get(key) === message) return;
+    this.reportedProblems.set(key, message);
+    this.logEvent('ERROR', message);
+    this.sendTelegramAlert(`⚠️ ${message}`);
+  }
+
+  persistSecrets() {
+    return this.writeJson(this.secretsPath, this.secrets);
+  }
+
+  /** Comisión real de una orden a mercado. */
+  getFeeRate() {
+    if (String(this.state.settings.mode).includes('FUTURES')) return FUTURES_TAKER_FEE;
     return getEffectiveFeeRate(this.state.settings.feeTier, 'taker');
   }
 
-  accrueFlexibleTreasuryYield() {
-    if (this.state.settings.enableTreasuryEarn === false) return;
-    const now = Date.now();
-    const lastTs = Number(this.state.lastTreasuryAccrualTs) || now;
-    const elapsedMs = Math.max(0, Math.min(24 * 3600_000, now - lastTs));
-    this.state.lastTreasuryAccrualTs = now;
-    if (elapsedMs < 30_000 || this.state.cashUsdt <= 5) return;
+  exchangeAuth(mode) {
+    return { apiKey: this.secrets.binanceApiKey, apiSecret: this.secrets.binanceApiSecret, useTestnet: mode.startsWith('TESTNET') };
+  }
 
-    // 6.5% APR conservador de Binance Simple Earn Flexible sobre liquidez libre en espera
-    const apr = 0.065;
-    const earnedUsdt = this.state.cashUsdt * (apr / (365 * 86_400_000)) * elapsedMs;
-    if (earnedUsdt > 0) {
-      this.state.cashUsdt = round6(this.state.cashUsdt + earnedUsdt);
-      this.state.treasuryEarnedUsdt = round6((this.state.treasuryEarnedUsdt || 0) + earnedUsdt);
-      this.state.realizedPnlUsdt = round6((this.state.realizedPnlUsdt || 0) + earnedUsdt);
+  /** Tope por compra, solo con dinero real. Las ventas nunca se limitan. */
+  maxOrderUsdt() {
+    const { mode, maxOrderCop } = this.state.settings;
+    if (!isRealMoney(mode) || !maxOrderCop) return Infinity;
+    const rate = this.lastMarketSnapshot.colombia?.usdtCopRate || this.state.referenceUsdtCopRate || 3520;
+    return Math.max(BINANCE_MIN_NOTIONAL_USDT * 1.15, Number(maxOrderCop) / rate);
+  }
+
+  // ==========================================================================
+  // SINCRONIZACIÓN CON BINANCE (stops nativos, cortes de red o de luz)
+  // ==========================================================================
+
+  /** Cartera al día con Binance y tendencia BTC. Va aparte del resto del escaneo: no depende de los demás datos del mercado. */
+  runTrendCycle() {
+    return this.withOrderLock(async () => {
+      await this.syncPositions();
+      try {
+        await this.settlePendingBuy();
+        await this.trend.run();
+        this.reportedProblems.delete('trend');
+      } catch (err) {
+        await this.reportProblem('trend', `Tendencia BTC: ${err.message}`);
+      }
+    });
+  }
+
+  /** Rebote de pánico: se llama con cada cierre de vela de 5 minutos. Devuelve false si hay que repetirlo enseguida. */
+  async runReboundCycle() {
+    if (!this.rebound.isEnabled()) return true;
+    let done = false;
+    try {
+      done = await this.rebound.run();
+      this.reportedProblems.delete('rebound');
+    } catch (err) {
+      await this.reportProblem('rebound', `Rebote de pánico: ${err.message}`);
     }
+    this.broadcastStreamEvent('rebound', this.rebound.status());
+    return done;
+  }
+
+  /** Atiende cada cierre de vela de 5 minutos. Si Binance todavía no la publicó o algo falló, repite a los 15 segundos. */
+  async startReboundClock() {
+    const done = await this.runReboundCycle().catch(() => false);
+    const untilClose = CANDLE_MS - (Date.now() % CANDLE_MS) + 1000;
+    setTimeout(() => this.startReboundClock(), done ? untilClose : Math.min(untilClose, 15_000)).unref();
+  }
+
+  /** Turbo Flash Bidireccional: evalúa Gear 1 (5m), Gear 2 (15m + 4h) y Gear 3 (Arbitraje Triangular). */
+  async runFlashCycle() {
+    if (!this.flash.isEnabled()) return true;
+    let done = false;
+    try {
+      done = await this.flash.run();
+      this.reportedProblems.delete('flash');
+    } catch (err) {
+      await this.reportProblem('flash', `Turbo Flash: ${err.message}`);
+    }
+    this.broadcastStreamEvent('flash', this.flash.status());
+    return done;
+  }
+
+  async startFlashClock() {
+    const done = await this.runFlashCycle().catch(() => false);
+    const untilClose = FLASH_CANDLE_MS - (Date.now() % FLASH_CANDLE_MS) + 1000;
+    setTimeout(() => this.startFlashClock(), done ? untilClose : Math.min(untilClose, 15_000)).unref();
+  }
+
+  /** La estrategia automática elegida; Omega no tiene pausa propia. */
+  get activeTrader() {
+    return [this.flash, this.trend, this.rebound].find((trader) => trader.isEnabled());
+  }
+
+  resumeStrategy() {
+    return this.withOrderLock(() => this.activeTrader?.resume());
+  }
+
+  async syncPositions() {
+    for (const pos of this.state.positions.filter((p) => isExchangeMode(p.mode))) {
+      await this.syncWithExchange(pos).catch((err) => this.reportProblem(`sync-${pos.id}`, `${pos.symbol}: no se pudo poner al día con Binance (${err.message}). Se reintenta en cada escaneo.`));
+    }
+  }
+
+  /** Registra lo que pasó sin que el bot lo viera: ventas sin confirmar, stops ejecutados o stops que faltan. */
+  async syncWithExchange(pos) {
+    if (await this.settlePendingSell(pos)) return;
+    if (await this.settleExchangeStop(pos)) return;
+    if (pos.stopPending || !pos.exchangeStopOrderId) {
+      const book = (await this.market.fetchBookTickers([pos.symbol]).catch(() => ({})))[pos.symbol]; // sin precio, al menos deja el stop
+      if (book) this.lastMarketSnapshot.bookTickers[pos.symbol] = book;
+      if (isPastStop(pos, pos.side === 'SHORT' ? book?.askPrice : book?.bidPrice)) {
+        await this.executeClose(pos.id, {
+          exitType: pos.tp1Hit ? 'TRAILING_BE_PROFIT' : 'STOP_LOSS',
+          reason: 'El precio ya había pasado el stop y no había uno activo en Binance.',
+          bookTickersOverride: { [pos.symbol]: book }
+        });
+        return;
+      }
+      await this.protectPosition(pos);
+    }
+    this.reportedProblems.delete(`sync-${pos.id}`);
+  }
+
+  /** Registra una compra que quedó sin confirmar. Mientras no se sepa qué pasó con ella, el bot no compra nada más. */
+  async settlePendingBuy() {
+    const pending = this.state.pendingBuy;
+    if (!pending) return;
+    let fill;
+    try {
+      fill = await this.market.fetchSpotOrder({ ...this.exchangeAuth(pending.mode), symbol: pending.symbol, orderId: pending.orderId });
+    } catch (err) {
+      throw new Error(`compra de ${pending.symbol} sin confirmar en Binance (${err.message})`);
+    }
+    if (fill?.executedQty > 0) await this.bookBuy(fill, pending);
+    else this.state.pendingBuy = null;
+  }
+
+  bookBuy(fill, order) {
+    const trader = [this.trend, this.rebound].find((t) => t.config.strategyId === order.strategyId);
+    return trader ? trader.bookBuy(fill, order) : this.bookOpen(fill, order);
+  }
+
+  /** Compra en Spot. El id queda en disco antes de enviar: tras un corte se consulta esa misma orden en vez de comprar otra vez. */
+  async buyOnSpot(order, { quantity, price, stopPrice }) {
+    const pending = { ...order, orderId: newClientOrderId() };
+    this.state.pendingBuy = pending;
+    await this.persistState();
+    let fill;
+    try {
+      fill = await this.market.submitSpotOrder({
+        ...this.exchangeAuth(order.mode),
+        symbol: order.symbol,
+        side: 'BUY',
+        rawQty: quantity,
+        referencePrice: price,
+        stopPrice,
+        clientOrderId: pending.orderId
+      });
+    } catch (err) {
+      if (!err.unknownStatus) this.state.pendingBuy = null;
+      throw err;
+    }
+    return this.bookBuy(fill, pending);
+  }
+
+  /** USDT que hay en Binance y cuántos faltan de los anotados en la cartera. */
+  async readSpotCash() {
+    const { settings, cashUsdt } = this.state;
+    if (!isSpotExchange(settings.mode)) return { free: cashUsdt, total: cashUsdt, missing: 0 };
+    const { free, total } = await this.market.fetchSpotBalance({
+      ...this.exchangeAuth(settings.mode),
+      asset: 'USDT',
+      isEnough: (balance) => balance.free >= cashUsdt - CASH_TOLERANCE_USDT
+    });
+    return { free, total, missing: cashUsdt - total };
+  }
+
+  /**
+   * USDT libre para comprar. Si en Binance hay menos de lo anotado, la persona lo usó por su cuenta: la cartera sigue
+   * con lo que queda y no lo cuenta como pérdida.
+   */
+  async syncCash() {
+    const { state } = this;
+    const { free, total, missing } = await this.readSpotCash();
+    if (missing > CASH_TOLERANCE_USDT) {
+      const equity = this.computePortfolioSummary().totalEquityUsdt;
+      const kept = (equity - missing) / equity;
+      state.cashUsdt = total;
+      state.peakEquityUsdt *= kept;
+      state.initialCapitalUsdt *= kept;
+      state.initialCapitalCop *= kept;
+      state.dayStart.equityUsdt *= kept;
+      this.logEvent('SYSTEM', `En Binance hay $${round2(missing)} USDT menos que en la cartera del bot: sigue con lo que queda. Si los devuelves, no los usará hasta que cierres todo y actives de nuevo el Capital Piloto.`);
+    }
+    return free;
+  }
+
+  async settlePendingSell(pos) {
+    if (!pos.pendingSell) return null;
+    const { orderId, ...meta } = pos.pendingSell;
+    const fill = await this.market.fetchSpotOrder({ ...this.exchangeAuth(pos.mode), symbol: pos.symbol, orderId });
+    pos.pendingSell = null;
+    return fill?.executedQty > 0 ? this.bookSpotSale(pos, fill, meta) : null;
+  }
+
+  async settleExchangeStop(pos) {
+    if (!isSpotExchange(pos.mode) || !pos.exchangeStopOrderId || !this.market.fetchSpotOrder) return null;
+    const stop = await this.market.fetchSpotOrder({ ...this.exchangeAuth(pos.mode), symbol: pos.symbol, orderId: pos.exchangeStopOrderId });
+    if (['NEW', 'PENDING_NEW', 'PARTIALLY_FILLED'].includes(stop?.status)) return null;
+    pos.exchangeStopOrderId = null;
+    pos.stopPending = true;
+    if (!(stop?.executedQty > 0)) return null;
+    return this.bookSpotSale(pos, stop, { exitType: 'STOP_LOSS', reason: 'Stop de protección ejecutado en Binance.' });
+  }
+
+  /** Deja en Binance el stop de la posición, en lugar del anterior. Si falla, avisa y se reintenta en el próximo escaneo. */
+  async protectPosition(pos) {
+    if (!isExchangeMode(pos.mode) || this.state.settings.enableExchangeHardStop === false || !this.market.placeExchangeProtectiveStop) return;
+    const auth = { ...this.exchangeAuth(pos.mode), symbol: pos.symbol };
+    const stop = {
+      ...auth,
+      marketType: pos.mode.includes('FUTURES') ? 'FUTURES' : 'SPOT',
+      positionSide: pos.side || 'LONG',
+      quantity: pos.quantity,
+      stopPrice: pos.stopLoss
+    };
+    pos.stopPending = true;
+    try {
+      if (isSpotExchange(pos.mode) && pos.exchangeStopOrderId) {
+        // El anterior solo se quita si Binance aceptaría el nuevo
+        const { reason } = await this.market.placeExchangeProtectiveStop({ ...stop, testOnly: true });
+        if (reason) throw new Error(reason);
+        const previous = await this.market.cancelSpotOrder({ ...auth, orderId: pos.exchangeStopOrderId });
+        if (previous.executedQty > 0) {
+          await this.settleExchangeStop(pos);
+          return;
+        }
+      }
+      // El id queda en disco antes de enviar: tras un corte de luz no queda un stop desconocido bloqueando el saldo
+      const clientOrderId = newClientOrderId();
+      pos.exchangeStopOrderId = clientOrderId;
+      await this.persistState();
+      const res = await this.market.placeExchangeProtectiveStop({ ...stop, clientOrderId });
+      if (!res.placed) throw new Error(res.reason);
+      pos.exchangeStopOrderId = res.stopOrderId;
+      pos.stopPending = false;
+      this.reportedProblems.delete(`stop-${pos.id}`);
+    } catch (err) {
+      if (err.nothingToSell) {
+        await this.closeSoldOutside(pos, this.lastMarketSnapshot.bookTickers[pos.symbol]?.bidPrice || pos.lastPrice, err.message);
+        return;
+      }
+      await this.reportProblem(
+        `stop-${pos.id}`,
+        `${pos.symbol}: no se pudo dejar el stop en Binance (${err.message}). El bot vigila el precio y lo reintenta en cada escaneo.`
+      );
+    }
+  }
+
+  /**
+   * Vende en Spot y registra lo que de verdad entró. El id queda en disco antes de enviar: tras un corte se consulta esa
+   * misma orden en vez de vender otra vez. Devuelve la operación si la posición quedó cerrada.
+   */
+  async sellOnSpot(pos, { quantity, price, exitType, reason }) {
+    const orderId = newClientOrderId();
+    pos.pendingSell = { orderId, exitType, reason };
+    await this.persistState();
+    let fill;
+    try {
+      fill = await this.market.submitSpotOrder({
+        ...this.exchangeAuth(pos.mode),
+        symbol: pos.symbol,
+        side: 'SELL',
+        rawQty: quantity,
+        referencePrice: price,
+        cancelOrderId: pos.exchangeStopOrderId,
+        clientOrderId: orderId
+      });
+    } catch (err) {
+      if (!err.unknownStatus) pos.pendingSell = null;
+      if (pos.exchangeStopOrderId) pos.stopPending = true;
+      if (err.stopExecuted) {
+        const trade = await this.settleExchangeStop(pos);
+        if (trade) return trade;
+      }
+      if (err.nothingToSell) return this.closeSoldOutside(pos, price, err.message);
+      throw err;
+    }
+    pos.pendingSell = null;
+    pos.exchangeStopOrderId = null;
+    pos.stopPending = true;
+    return this.bookSpotSale(pos, fill, { exitType, reason });
+  }
+
+  /** La persona vendió o movió la moneda por su cuenta: se registra como una venta al precio actual. */
+  closeSoldOutside(pos, price, reason) {
+    this.applySale(pos, { quantity: pos.quantity, price, fee: 0, isFinal: true });
+    return this.finishClose(pos, { price, exitType: 'EXTERNAL', reason });
+  }
+
+  /** Registra una salida total o parcial en la caja, la ganancia y las comisiones. */
+  applySale(pos, { quantity, price, fee, isFinal = false }) {
+    const costUsdt = pos.costBasisUsdt * (isFinal ? 1 : quantity / pos.quantity);
+    const returnedUsdt = Math.max(0, grossExitUsdt(pos, quantity, price) - fee);
+    this.state.cashUsdt += returnedUsdt;
+    this.state.realizedPnlUsdt += returnedUsdt - costUsdt;
+    this.state.totalFeesPaidUsdt += fee;
+    pos.partialRealizedUsdt += returnedUsdt - costUsdt;
+    pos.feesUsdt += fee;
+    pos.costBasisUsdt -= costUsdt;
+    pos.soldQty = round8((pos.soldQty || 0) + quantity);
+    pos.quantity = round8(pos.quantity - quantity);
+  }
+
+  async finishClose(pos, { price, exitType, reason }) {
+    const rate = this.lastMarketSnapshot.colombia?.usdtCopRate || this.state.referenceUsdtCopRate || 3520;
+    const side = pos.side || 'LONG';
+    const netPnlUsdt = pos.partialRealizedUsdt;
+    const netPnlCop = netPnlUsdt * rate;
+    const pnlPct = pos.initialCostBasisUsdt > 0 ? (netPnlUsdt / pos.initialCostBasisUsdt) * 100 : 0;
+    const closedTrade = {
+      id: `TRD-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      mode: pos.mode,
+      symbol: pos.symbol,
+      side,
+      strategyId: pos.strategyId,
+      entryTime: pos.entryTime,
+      exitTime: new Date().toISOString(),
+      entryPrice: roundPrice(pos.avgEntryPrice),
+      exitPrice: roundPrice(price),
+      quantity: pos.soldQty,
+      tp1Hit: Boolean(pos.tp1Hit),
+      feesUsdt: round4(pos.feesUsdt),
+      netPnlUsdt: round4(netPnlUsdt),
+      netPnlCop: round2(netPnlCop),
+      pnlPct: round2(pnlPct),
+      exitType,
+      reason
+    };
+
+    this.state.positions = this.state.positions.filter((p) => p !== pos);
+    this.state.closedTrades.push(closedTrade);
+    this.lastCloseCooldownMap.set(pos.symbol, { ts: Date.now(), wasStopLoss: exitType === 'STOP_LOSS' });
+    if (exitType === 'STOP_LOSS' && !pos.tp1Hit) {
+      this.lastStopBySymbol[pos.symbol] = { ts: Date.now(), side, stopPrice: price };
+    } else {
+      delete this.lastStopBySymbol[pos.symbol];
+    }
+    const result = `${netPnlCop >= 0 ? '+' : ''}$${Math.round(netPnlCop).toLocaleString('es-CO')} COP`;
+    this.logEvent(netPnlUsdt >= 0 ? 'PROFIT' : 'LOSS', `[${pos.mode}] Cierre ${side} ${pos.symbol} (${exitType}) a $${roundPrice(price)} | Neto: ${result} (${round2(pnlPct)}%).`);
+
+    if (pos.strategyId === TREND_STRATEGY_ID) {
+      this.state.trend.dustQty = pos.quantity;
+      if (exitType === 'MANUAL') await this.trend.pause('cerraste la posición a mano');
+      if (exitType === 'EXTERNAL') await this.trend.pause('el BTC se vendió fuera del bot');
+    }
+    if (pos.strategyId === REBOUND_STRATEGY_ID) this.rebound.onClose(pos, exitType);
+    if (pos.strategyId === FLASH_STRATEGY_ID) this.flash.onClose(pos, exitType);
+    await this.persistState();
+    this.broadcastStreamEvent('trade', { type: 'CLOSE', trade: closedTrade, portfolio: this.computePortfolioSummary() });
+    this.sendTelegramAlert(
+      `${netPnlUsdt >= 0 ? '💰' : '🛡️'} *CIERRE ${side} (${pos.mode})*\nPar: *${pos.symbol}* (${exitType})\nEntrada: $${closedTrade.entryPrice} → Salida: $${closedTrade.exitPrice}\nNeto: *${result}* (${round2(pnlPct)}%)`
+    );
+    return closedTrade;
+  }
+
+  /** Registra una venta ya ejecutada en Binance. Devuelve la operación si con ella se cerró la posición. */
+  async bookSpotSale(pos, fill, { exitType, reason }) {
+    const { avgFillPrice: price, commissionUsdt: fee } = fill;
+    if (exitType === 'TAKE_PROFIT_1') pos.tp1Hit = true;
+    const isRestUnsellable = (pos.quantity - fill.executedQty) * price < BINANCE_MIN_NOTIONAL_USDT;
+    if (!isRestUnsellable && !fill.balanceExhausted) {
+      this.applySale(pos, { quantity: fill.executedQty, price, fee });
+      await this.persistState();
+      return null;
+    }
+    // Si falta más que un resto, la persona vendió la diferencia por su cuenta
+    const soldOutside = !isRestUnsellable;
+    this.applySale(pos, { quantity: fill.balanceExhausted ? pos.quantity : fill.executedQty, price, fee, isFinal: true });
+    return this.finishClose(pos, { price, exitType: soldOutside ? 'EXTERNAL' : exitType, reason });
   }
 
   // ==========================================================================
@@ -314,9 +701,13 @@ export class PulsoQuantEngine {
     if (now - lastCheck < 200) return;
     this.tickThrottleMap.set(symbol, now);
 
-    const openPos = this.state.positions.find((p) => p.symbol === symbol);
-    if (!openPos || this.processingPositions.has(openPos.id)) return;
+    for (const pos of this.state.positions.filter((p) => p.symbol === symbol)) await this.managePositionOnTick(pos, tick);
+    if (this.flash.isEnabled()) this.flash.onRealtimeBookTick().catch(() => {});
+  }
 
+  async managePositionOnTick(openPos, tick) {
+    if (this.processingPositions.has(openPos.id)) return;
+    const { symbol } = openPos;
     const side = openPos.side || 'LONG';
     const currentExitPrice = side === 'LONG' ? tick.bidPrice : tick.askPrice;
     openPos.lastPrice = currentExitPrice;
@@ -327,10 +718,7 @@ export class PulsoQuantEngine {
     // Actualizar Ratchet Profit-Lock Progresivo tick-a-tick cuando TP1 ya fue asegurado
     if (openPos.tp1Hit) {
       const candles1h = this.lastMarketSnapshot.candlesBySymbolTf?.[symbol]?.['1h'];
-      const liveAtr =
-        candles1h?.length >= 20
-          ? Math.abs(candles1h[candles1h.length - 1].high - candles1h[candles1h.length - 1].low) || openPos.avgEntryPrice * 0.008
-          : openPos.avgEntryPrice * 0.008;
+      const liveAtr = candles1h?.length >= 20 ? atr(candles1h.slice(0, -1)).at(-1) : openPos.avgEntryPrice * 0.008;
       openPos.stopLoss = computeProgressiveRatchetStop({
         side,
         entryPrice: openPos.avgEntryPrice,
@@ -338,7 +726,7 @@ export class PulsoQuantEngine {
         initialRiskDist: openPos.initialRiskDist || Math.abs(openPos.avgEntryPrice - (openPos.tp1 || openPos.avgEntryPrice)) / 0.82,
         extremePrice: side === 'LONG' ? openPos.highestPrice : openPos.lowestPrice,
         atr: liveAtr,
-        feeRate: this.getFeeRate(symbol),
+        feeRate: this.getFeeRate(),
         trailAtrMult: openPos.trailAtrMult || 2.1
       });
     }
@@ -351,38 +739,49 @@ export class PulsoQuantEngine {
       const hitTp1 =
         (side === 'LONG' && currentExitPrice >= openPos.tp1) ||
         (side === 'SHORT' && currentExitPrice <= openPos.tp1);
-      if (hitTp1) {
-        this.processingPositions.add(openPos.id);
-        try {
-          await this.harvestPartialTp1(openPos, currentExitPrice);
-        } finally {
-          this.processingPositions.delete(openPos.id);
-        }
-        return;
-      }
+      if (hitTp1) return this.autoExit(openPos, () => this.withOrderLock(() => this.harvestPartialTp1(openPos, currentExitPrice)));
     }
 
     // 2. Cierre TP2 o Stop-Loss / Break-Even Stop en tiempo real
     const hitTp2 =
       openPos.tp2 &&
       ((side === 'LONG' && currentExitPrice >= openPos.tp2) || (side === 'SHORT' && currentExitPrice <= openPos.tp2));
-    const hitSl =
-      openPos.stopLoss &&
-      ((side === 'LONG' && currentExitPrice <= openPos.stopLoss) || (side === 'SHORT' && currentExitPrice >= openPos.stopLoss));
+    const hitSl = isPastStop(openPos, currentExitPrice);
+    const hitFlashTime = openPos.strategyId === FLASH_STRATEGY_ID && openPos.exitAt && Date.now() >= openPos.exitAt;
 
-    if (hitTp2 || hitSl) {
-      this.processingPositions.add(openPos.id);
-      try {
-        const exitType = hitTp2 ? 'TAKE_PROFIT_2' : openPos.tp1Hit ? 'TRAILING_BE_PROFIT' : 'STOP_LOSS';
-        const reason = hitTp2
-          ? `TP2 alcanzado en tiempo real ($${currentExitPrice}).`
-          : openPos.tp1Hit
+    if (hitTp2 || hitSl || hitFlashTime) {
+      const exitType = hitTp2
+        ? 'TAKE_PROFIT_2'
+        : hitSl
+          ? openPos.tp1Hit
+            ? 'TRAILING_BE_PROFIT'
+            : 'STOP_LOSS'
+          : 'FLASH_TIME';
+      const reason = hitTp2
+        ? `TP2 alcanzado en tiempo real ($${currentExitPrice}).`
+        : hitSl
+          ? openPos.tp1Hit
             ? `Stop Break-Even ejecutado en tiempo real asegurando ganancia neta ($${currentExitPrice}).`
-            : `Stop-Loss ejecutado en tiempo real ($${currentExitPrice}).`;
-        await this.closePosition(openPos.id, { reason, exitType, bookTickersOverride: this.lastMarketSnapshot.bookTickers });
-      } finally {
-        this.processingPositions.delete(openPos.id);
-      }
+            : `Stop-Loss ejecutado en tiempo real ($${currentExitPrice}).`
+          : `Rotación rápida Turbo Flash completada por tiempo ($${currentExitPrice}).`;
+      await this.autoExit(openPos, () =>
+        this.closePosition(openPos.id, { reason, exitType, bookTickersOverride: this.lastMarketSnapshot.bookTickers })
+      );
+    }
+  }
+
+  /** Salida automática: si Binance la rechaza avisa y espera, en vez de insistir con cada tick. */
+  async autoExit(pos, exit) {
+    if ((this.exitRetryAt.get(pos.id) || 0) > Date.now()) return;
+    this.processingPositions.add(pos.id);
+    try {
+      await exit();
+    } catch (err) {
+      if (!this.state.positions.includes(pos)) return; // se cerró por otra vía mientras esperaba su turno
+      this.exitRetryAt.set(pos.id, Date.now() + EXIT_RETRY_MS);
+      await this.reportProblem(`exit-${pos.id}`, `${pos.symbol}: no se pudo vender (${err.message}). Se reintenta cada 30 segundos.`);
+    } finally {
+      this.processingPositions.delete(pos.id);
     }
   }
 
@@ -431,6 +830,9 @@ export class PulsoQuantEngine {
     if (isClosed && interval === '1h') {
       this.recomputeOmegaAutonomousState();
     }
+    if (isClosed && (interval === '5m' || interval === '15m') && symbol === 'BTCUSDT' && this.flash.isEnabled()) {
+      this.runFlashCycle().catch(() => {});
+    }
     this.broadcastStreamEvent('matrix', {
       ts: new Date().toISOString(),
       symbol,
@@ -438,56 +840,23 @@ export class PulsoQuantEngine {
       omegaStatus: this.lastOmegaState
     });
 
-    if (this.isAutoExecutionEnabled() && (isClosed || now - this.lastAutoAllocAt >= 15000)) {
+    if (isClosed || now - this.lastAutoAllocAt >= 15000) {
       this.lastAutoAllocAt = now;
       await this.autoAllocateBestSignals();
     }
   }
 
-  async addTrancheToPosition(pos, execPrice) {
-    const feeRate = this.getFeeRate();
-    const roundTripCost = 2 * feeRate + 0.0006;
-    const allocUsdt = Math.min(this.state.cashUsdt, pos.trancheSizeUsdt || 7.2);
-    if (allocUsdt < BINANCE_MIN_NOTIONAL_USDT) return;
-
-    const feeUsdt = allocUsdt * feeRate;
-    const addedQty = (allocUsdt - feeUsdt) / execPrice;
-    const newQty = pos.quantity + addedQty;
-
-    pos.avgEntryPrice = round6((pos.avgEntryPrice * pos.quantity + execPrice * addedQty) / newQty);
-    pos.quantity = round6(newQty);
-    pos.costBasisUsdt = round4(pos.costBasisUsdt + allocUsdt);
-    pos.initialCostBasisUsdt = round4((pos.initialCostBasisUsdt || pos.costBasisUsdt) + allocUsdt);
-    pos.entryFeeUsdt = round4((pos.entryFeeUsdt || 0) + feeUsdt);
-    pos.tranches = (pos.tranches || 1) + 1;
-
-    const targetMove = Math.max(0.0068, 2.9 * roundTripCost);
-    pos.tp1 = round6((pos.side || 'LONG') === 'LONG' ? pos.avgEntryPrice * (1 + targetMove) : pos.avgEntryPrice * (1 - targetMove));
-    pos.tp2 = round6((pos.side || 'LONG') === 'LONG' ? pos.avgEntryPrice * (1 + targetMove * 2.0) : pos.avgEntryPrice * (1 - targetMove * 2.0));
-    pos.stopLoss = round6((pos.side || 'LONG') === 'LONG' ? pos.avgEntryPrice * 0.964 : pos.avgEntryPrice * 1.036);
-
-    this.state.cashUsdt = round4(this.state.cashUsdt - allocUsdt);
-    this.state.totalFeesPaidUsdt = round4(this.state.totalFeesPaidUsdt + feeUsdt);
-    this.logEvent('TRANCHE', `[${pos.mode}] Tramo ${pos.tranches}/3 añadido en ${pos.symbol} (${pos.side}) a $${execPrice} → Promedio $${pos.avgEntryPrice} | Nuevo TP1 $${pos.tp1}.`);
-    await this.persistState();
-    this.broadcastStreamEvent('trade', { type: 'TRANCHE', symbol: pos.symbol, position: pos, portfolio: this.computePortfolioSummary() });
-  }
-
   async harvestPartialTp1(pos, execPrice) {
-    const feeRate = this.getFeeRate(pos.symbol);
+    if (!this.state.positions.includes(pos) || pos.pendingSell) return;
+    const feeRate = this.getFeeRate();
     const rate = this.lastMarketSnapshot.colombia?.usdtCopRate || this.state.referenceUsdtCopRate || 3520;
     const roundTripCost = 2 * feeRate + 0.0006;
     const partialFrac = pos.tp1Fraction || STRATEGIES[pos.strategyId]?.tp1Fraction || 0.65;
     let partialQty = pos.quantity * partialFrac;
-    let partialCollateral = pos.costBasisUsdt * partialFrac;
-    const isExchangeMode =
-      pos.mode === 'TESTNET_SPOT' ||
-      pos.mode === 'LIVE_SPOT' ||
-      pos.mode === 'TESTNET_FUTURES' ||
-      pos.mode === 'LIVE_FUTURES_1X';
+    const partialCollateral = pos.costBasisUsdt * partialFrac;
 
-    // Si en cuenta pequeña (ej. $9 USDT) el 45% queda bajo el mínimo de $5.25 USDT de Binance,
-    // no dividir orden (evita rechazo MIN_NOTIONAL) pero SÍ mover inmediatamente el Stop-Loss a Break-Even en vivo y en Binance
+    // Si alguna de las dos partes queda bajo el mínimo de Binance no se divide la orden,
+    // pero SÍ se mueve de inmediato el Stop-Loss a Break-Even aquí y en Binance
     const remainingCol = pos.costBasisUsdt - partialCollateral;
     if (partialCollateral < BINANCE_MIN_NOTIONAL_USDT * 1.05 || remainingCol < BINANCE_MIN_NOTIONAL_USDT * 1.05) {
       pos.tp1Hit = true;
@@ -496,23 +865,10 @@ export class PulsoQuantEngine {
       } else {
         pos.stopLoss = round6(Math.min(pos.stopLoss, pos.avgEntryPrice * (1 - roundTripCost - 0.0006)));
       }
-      if (isExchangeMode && this.state.settings.enableExchangeHardStop !== false && this.market.placeExchangeProtectiveStop) {
-        await this.market
-          .placeExchangeProtectiveStop({
-            apiKey: this.secrets.binanceApiKey,
-            apiSecret: this.secrets.binanceApiSecret,
-            useTestnet: pos.mode.startsWith('TESTNET'),
-            marketType: pos.mode.includes('FUTURES') ? 'FUTURES' : 'SPOT',
-            symbol: pos.symbol,
-            positionSide: pos.side || 'LONG',
-            quantity: pos.quantity,
-            stopPrice: pos.stopLoss
-          })
-          .catch(() => {});
-      }
+      await this.protectPosition(pos);
       this.logEvent(
         'TP1_LOCK',
-        `[${pos.mode}] TP1 alcanzado en ${pos.symbol}: lote compacto mantenido al 100% para cumplir mínimo Binance ($5 USDT) con Stop blindado en Break-Even ($${pos.stopLoss}).`
+        `[${pos.mode}] TP1 alcanzado en ${pos.symbol}: lote compacto mantenido al 100% para cumplir mínimo Binance ($5 USDT) con Stop en Break-Even ($${pos.stopLoss}).`
       );
       await this.persistState();
       this.broadcastStreamEvent('trade', { type: 'TP1_LOCK', symbol: pos.symbol, position: pos, portfolio: this.computePortfolioSummary() });
@@ -520,56 +876,27 @@ export class PulsoQuantEngine {
     }
 
     let actualExecPrice = execPrice;
-    if (pos.mode === 'TESTNET_SPOT' || pos.mode === 'LIVE_SPOT') {
-      const res = await this.market.submitSpotOrder({
-        apiKey: this.secrets.binanceApiKey,
-        apiSecret: this.secrets.binanceApiSecret,
-        useTestnet: pos.mode === 'TESTNET_SPOT',
-        symbol: pos.symbol,
-        side: 'SELL',
-        rawQty: partialQty,
-        referencePrice: execPrice
-      });
-      partialQty = res.executedQty || partialQty;
-      actualExecPrice = res.avgFillPrice || execPrice;
-      partialCollateral = pos.costBasisUsdt * Math.min(1, partialQty / Math.max(1e-9, pos.quantity));
-    } else if (pos.mode === 'TESTNET_FUTURES' || pos.mode === 'LIVE_FUTURES_1X') {
-      const res = await this.market.submitFuturesOrder({
-        apiKey: this.secrets.binanceApiKey,
-        apiSecret: this.secrets.binanceApiSecret,
-        useTestnet: pos.mode === 'TESTNET_FUTURES',
-        symbol: pos.symbol,
-        side: (pos.side || 'LONG') === 'LONG' ? 'SELL' : 'BUY',
-        rawQty: partialQty,
-        referencePrice: execPrice,
-        leverage: 1,
-        reduceOnly: true
-      });
-      partialQty = res.executedQty || partialQty;
-      actualExecPrice = res.avgFillPrice || execPrice;
-      partialCollateral = pos.costBasisUsdt * Math.min(1, partialQty / Math.max(1e-9, pos.quantity));
-    }
-
-    const exitFee = partialQty * actualExecPrice * feeRate;
-    let returnedUsdt;
-    if ((pos.side || 'LONG') === 'LONG') {
-      returnedUsdt = Math.max(0, partialQty * actualExecPrice - exitFee);
+    const realizedBefore = pos.partialRealizedUsdt;
+    if (isSpotExchange(pos.mode)) {
+      if (await this.sellOnSpot(pos, { quantity: partialQty, price: execPrice, exitType: 'TAKE_PROFIT_1', reason: 'TP1 parcial.' })) return;
     } else {
-      const grossPnl = (pos.avgEntryPrice - actualExecPrice) * partialQty;
-      returnedUsdt = Math.max(0, partialCollateral + grossPnl - exitFee);
+      if (isExchangeMode(pos.mode)) {
+        const res = await this.market.submitFuturesOrder({
+          ...this.exchangeAuth(pos.mode),
+          symbol: pos.symbol,
+          side: (pos.side || 'LONG') === 'LONG' ? 'SELL' : 'BUY',
+          rawQty: partialQty,
+          referencePrice: execPrice,
+          leverage: 1,
+          reduceOnly: true
+        });
+        partialQty = res.executedQty || partialQty;
+        actualExecPrice = res.avgFillPrice || execPrice;
+      }
+      this.applySale(pos, { quantity: partialQty, price: actualExecPrice, fee: partialQty * actualExecPrice * feeRate });
     }
-
-    const partialNetPnlUsdt = returnedUsdt - partialCollateral;
-
-    this.state.cashUsdt = round4(this.state.cashUsdt + returnedUsdt);
-    this.state.realizedPnlUsdt = round4(this.state.realizedPnlUsdt + partialNetPnlUsdt);
-    this.state.totalFeesPaidUsdt = round4(this.state.totalFeesPaidUsdt + exitFee);
-
-    pos.quantity = round6(Math.max(0, pos.quantity - partialQty));
-    pos.costBasisUsdt = round4(Math.max(0, pos.costBasisUsdt - partialCollateral));
-    pos.partialRealizedUsdt = round4((pos.partialRealizedUsdt || 0) + partialNetPnlUsdt);
+    const partialNetPnlUsdt = pos.partialRealizedUsdt - realizedBefore;
     pos.tp1Hit = true;
-
     pos.stopLoss = computeProgressiveRatchetStop({
       side: pos.side || 'LONG',
       entryPrice: pos.avgEntryPrice,
@@ -580,33 +907,17 @@ export class PulsoQuantEngine {
       feeRate,
       trailAtrMult: pos.trailAtrMult || 2.1
     });
-
-    // Actualizar Stop-Loss Nativo en los servidores de Binance por la cantidad restante en Break-Even
-    if (isExchangeMode && this.state.settings.enableExchangeHardStop !== false && this.market.placeExchangeProtectiveStop) {
-      const slRes = await this.market
-        .placeExchangeProtectiveStop({
-          apiKey: this.secrets.binanceApiKey,
-          apiSecret: this.secrets.binanceApiSecret,
-          useTestnet: pos.mode.startsWith('TESTNET'),
-          marketType: pos.mode.includes('FUTURES') ? 'FUTURES' : 'SPOT',
-          symbol: pos.symbol,
-          positionSide: pos.side || 'LONG',
-          quantity: pos.quantity,
-          stopPrice: pos.stopLoss
-        })
-        .catch(() => null);
-      if (slRes?.stopOrderId) pos.exchangeStopOrderId = slRes.stopOrderId;
-    }
+    await this.protectPosition(pos);
 
     const pctClosed = Math.round(partialFrac * 100);
     this.logEvent(
       'TP1_LOCK',
-      `[${pos.mode}] TP1 asegurado en ${pos.symbol} (${pos.side}): ${pctClosed}% cerrado (+$${Math.round(partialNetPnlUsdt * rate).toLocaleString('es-CO')} COP). Stop en Break-Even ($${pos.stopLoss}) + Runner ${100 - pctClosed}% activo.`
+      `[${pos.mode}] TP1 en ${pos.symbol} (${pos.side}): ${pctClosed}% cerrado (${partialNetPnlUsdt >= 0 ? '+' : ''}$${Math.round(partialNetPnlUsdt * rate).toLocaleString('es-CO')} COP). Stop en Break-Even ($${pos.stopLoss}) + Runner ${100 - pctClosed}% activo.`
     );
     await this.persistState();
     this.broadcastStreamEvent('trade', { type: 'TP1_LOCK', symbol: pos.symbol, position: pos, portfolio: this.computePortfolioSummary() });
-    await this.sendTelegramAlert(
-      `🔒 *TP1 ASEGURADO + RUNNER ASIMÉTRICO*\nPar: *${pos.symbol}* (${pos.side})\n${pctClosed}% cosechado a $${actualExecPrice} (+$${Math.round(partialNetPnlUsdt * rate).toLocaleString('es-CO')} COP)\n${100 - pctClosed}% restante protegido sin pérdida en SL $${pos.stopLoss}`
+    this.sendTelegramAlert(
+      `🔒 *TP1 parcial*\nPar: *${pos.symbol}* (${pos.side})\n${pctClosed}% vendido a $${actualExecPrice} (${partialNetPnlUsdt >= 0 ? '+' : ''}$${Math.round(partialNetPnlUsdt * rate).toLocaleString('es-CO')} COP)\nStop del ${100 - pctClosed}% restante: $${pos.stopLoss}`
     );
   }
 
@@ -680,7 +991,7 @@ export class PulsoQuantEngine {
       lastStopBySymbol: this.lastStopBySymbol,
       globalRadar: this.lastMarketSnapshot.globalRadar,
       feeRate: this.getFeeRate(),
-      slippageRate: this.state.settings.useSmartMaker !== false ? 0.00015 : 0.0003,
+      slippageRate: 0.0003,
       allowShort: Boolean(this.state.settings.allowShort),
       equityUsdt: portfolio.totalEquityUsdt || this.state.initialCapitalUsdt || 43.7,
       usdtCopRate: rate,
@@ -690,8 +1001,14 @@ export class PulsoQuantEngine {
     return this.lastOmegaState;
   }
 
-  async autoAllocateBestSignals() {
-    if (!this.isAutoExecutionEnabled()) return;
+  /** Entradas automáticas de Omega y la matriz. Solo en simulación o Testnet: con costos reales pierden dinero. */
+  autoAllocateBestSignals() {
+    const { strategyEngine, mode } = this.state.settings;
+    if (strategyEngine !== 'omega' || isRealMoney(mode) || !this.isAutoExecutionEnabled()) return Promise.resolve();
+    return this.withOrderLock(() => this.allocateBestSignals());
+  }
+
+  async allocateBestSignals() {
     const summary = this.computePortfolioSummary();
     if (!summary.riskStatus.tradingAllowed) return;
     const maxPos = this.state.settings.riskGuards.maxOpenPositions || 2;
@@ -709,19 +1026,17 @@ export class PulsoQuantEngine {
         if (this.state.positions.find((p) => p.symbol === cand.symbol)) continue;
         if (cand.side === 'SHORT' && !this.state.settings.allowShort) continue;
 
-        const cooldownInfo = this.lastCloseCooldownMap.get(cand.symbol);
-        const lastCloseTs = typeof cooldownInfo === 'object' ? cooldownInfo.ts : Number(cooldownInfo || 0);
-        const wasStopLoss = typeof cooldownInfo === 'object' ? cooldownInfo.wasStopLoss : true;
+        const lastClose = this.lastCloseCooldownMap.get(cand.symbol);
         // Enfriamiento institucional de 4h tras Stop-Loss, salvo Re-Entrada Post-Barrido ("Shakeout Reclaim") confirmada por Order-Flow
-        const requiredCooldownMs = wasStopLoss ? 4 * 3600_000 : 3600_000;
-        if (!cand.isShakeoutReclaim && now - lastCloseTs < requiredCooldownMs) continue;
+        const requiredCooldownMs = lastClose?.wasStopLoss ? 4 * 3600_000 : 3600_000;
+        if (!cand.isShakeoutReclaim && now - (lastClose?.ts || 0) < requiredCooldownMs) continue;
 
         const remainingSlots = Math.max(1, maxPos - this.state.positions.length);
         const maxSlotUsdt = (this.state.cashUsdt / remainingSlots) * 0.94;
         const allocUsdt = Math.min(this.state.cashUsdt, maxSlotUsdt, cand.suggestedUsdt);
         if (allocUsdt < BINANCE_MIN_NOTIONAL_USDT * 1.1) continue;
 
-        await this.openPosition({
+        await this.executeOpen({
           symbol: cand.symbol,
           side: cand.side,
           amountUsdt: allocUsdt,
@@ -729,12 +1044,11 @@ export class PulsoQuantEngine {
           tp1: cand.tp1,
           tp2: cand.tp2,
           stopLoss: cand.stopLoss,
-          trancheSizeUsdt: allocUsdt,
           trailAtrMult: cand.trailAtrMult,
           tp1Fraction: cand.tp1Fraction,
           reason: cand.reason,
           bookTickersOverride: this.lastMarketSnapshot.bookTickers
-        }).catch(() => {});
+        }).catch((err) => this.reportProblem(`open-${cand.symbol}`, `${cand.symbol}: no se pudo abrir (${err.message})`));
       }
       return;
     }
@@ -756,8 +1070,7 @@ export class PulsoQuantEngine {
         if (this.state.positions.find((p) => p.symbol === row.symbol)) return false;
         const side = row.masterAction === 'SELL' ? 'SHORT' : 'LONG';
         if (side === 'SHORT' && !this.state.settings.allowShort) return false;
-        const lastClose = this.lastCloseCooldownMap.get(row.symbol) || 0;
-        if (now - lastClose < cooldownMs) return false;
+        if (now - (this.lastCloseCooldownMap.get(row.symbol)?.ts || 0) < cooldownMs) return false;
         return (row.bestCertification.profitFactor || 0) >= 1.3;
       })
       .sort(
@@ -776,7 +1089,7 @@ export class PulsoQuantEngine {
       const allocUsdt = Math.min(this.state.cashUsdt, Math.max(BINANCE_MIN_NOTIONAL_USDT * 1.2, slotUsdt * 0.9));
       if (allocUsdt < BINANCE_MIN_NOTIONAL_USDT * 1.1) break;
 
-      await this.openPosition({
+      await this.executeOpen({
         symbol: row.symbol,
         side,
         amountUsdt: allocUsdt,
@@ -784,22 +1097,30 @@ export class PulsoQuantEngine {
         tp1: row.tradePlan.tp1,
         tp2: row.tradePlan.tp2,
         stopLoss: row.tradePlan.stopLoss,
-        trancheSizeUsdt: allocUsdt,
         reason: `Setup Asimétrico v5 (${row.bestCertification.historicalWinRatePct}% WR · PF ${row.bestCertification.profitFactor} · ${row.bestCertification.tf})`,
         bookTickersOverride: this.lastMarketSnapshot.bookTickers
-      }).catch(() => {});
+      }).catch((err) => this.reportProblem(`open-${row.symbol}`, `${row.symbol}: no se pudo abrir (${err.message})`));
     }
-  }
-
-  async maybeAutoEnterFromMatrix(symbol) {
-    return this.autoAllocateBestSignals();
   }
 
   // ==========================================================================
   // ESCANEO COMPLETO (4 TEMPORALIDADES × 8 ACTIVOS) Y CARTERA UNIFICADA
   // ==========================================================================
 
+  /** Escaneo periódico: un fallo deja un solo aviso, no uno cada 90 segundos. */
+  async runBackgroundScan() {
+    try {
+      await this.scanMarketAndManage();
+      this.reportedProblems.delete('scan');
+    } catch (err) {
+      await this.reportProblem('scan', `No se pudo actualizar el mercado: ${err.message}`);
+    }
+  }
+
   async scanMarketAndManage() {
+    await this.runTrendCycle();
+    await this.trend.refreshAudit().catch(() => {}); // solo informa: si falla, se intenta en el próximo escaneo
+
     const [colombia, bookTickers, extraBookTickers, tickers24h, futuresContext, openInterestContext, globalRadar] =
       await Promise.all([
         this.market.fetchColombiaMarketContext(),
@@ -858,11 +1179,8 @@ export class PulsoQuantEngine {
         this.lastMarketSnapshot.candles4hBySymbol[rSym] = radar4hResults[j];
       }
     }
-    this.accrueFlexibleTreasuryYield();
     this.recomputeOmegaAutonomousState();
-    if (this.isAutoExecutionEnabled()) {
-      await this.autoAllocateBestSignals();
-    }
+    await this.autoAllocateBestSignals();
 
     this.lastMarketSnapshot.lastScanAt = new Date().toISOString();
     this.lastMarketSnapshot.scanCount += 1;
@@ -871,7 +1189,8 @@ export class PulsoQuantEngine {
     this.broadcastStreamEvent('matrix', {
       ts: this.lastMarketSnapshot.lastScanAt,
       mtfMatrix: this.lastMarketSnapshot.mtfMatrix,
-      omegaStatus: this.lastOmegaState
+      omegaStatus: this.lastOmegaState,
+      trend: this.trend.status()
     });
     return this.getDashboardPayload();
   }
@@ -889,16 +1208,8 @@ export class PulsoQuantEngine {
       const book = bookTickers?.[pos.symbol];
       const currentPrice = side === 'LONG' ? book?.bidPrice || pos.lastPrice || pos.avgEntryPrice : book?.askPrice || pos.lastPrice || pos.avgEntryPrice;
 
-      let netValueUsdt;
-      if (side === 'LONG') {
-        const gross = pos.quantity * currentPrice;
-        netValueUsdt = Math.max(0, gross - gross * feeRate);
-      } else {
-        const grossPnl = (pos.avgEntryPrice - currentPrice) * pos.quantity;
-        const estFee = pos.quantity * currentPrice * feeRate;
-        netValueUsdt = Math.max(0, pos.costBasisUsdt + grossPnl - estFee);
-      }
-
+      const estFee = pos.quantity * currentPrice * feeRate;
+      const netValueUsdt = Math.max(0, grossExitUsdt(pos, pos.quantity, currentPrice) - estFee);
       const pnlUsdt = netValueUsdt - pos.costBasisUsdt;
       const pnlCop = pnlUsdt * rate;
       const pnlPct = pos.costBasisUsdt > 0 ? (pnlUsdt / pos.costBasisUsdt) * 100 : 0;
@@ -909,7 +1220,7 @@ export class PulsoQuantEngine {
       return {
         ...pos,
         side,
-        currentPrice: round6(currentPrice),
+        currentPrice: roundPrice(currentPrice),
         netValueUsdt: round4(netValueUsdt),
         netValueCop: round2(netValueUsdt * rate),
         unrealizedPnlUsdt: round4(pnlUsdt),
@@ -931,29 +1242,22 @@ export class PulsoQuantEngine {
         : 0;
 
     const todayKey = new Date().toISOString().slice(0, 10);
-    const todayClosedPnlUsdt = (this.state.closedTrades || [])
-      .filter((t) => String(t.exitTime || '').startsWith(todayKey))
-      .reduce((acc, t) => acc + (Number(t.netPnlUsdt) || 0), 0);
-    const dailyNetPnlUsdt = todayClosedPnlUsdt + unrealizedPnlUsdt;
-    const dailyLossPct =
-      this.state.initialCapitalUsdt > 0 && dailyNetPnlUsdt < 0
-        ? (Math.abs(dailyNetPnlUsdt) / this.state.initialCapitalUsdt) * 100
-        : 0;
+    if (this.state.dayStart?.day !== todayKey) this.state.dayStart = { day: todayKey, equityUsdt: totalEquityUsdt };
+    const dayStartUsdt = this.state.dayStart.equityUsdt;
+    const dailyLossPct = dayStartUsdt > 0 ? Math.max(0, (1 - totalEquityUsdt / dayStartUsdt) * 100) : 0;
 
-    const closed = this.state.closedTrades || [];
+    const ledger = ledgerOf(this.state.settings.mode);
+    const closed = (this.state.closedTrades || []).filter((t) => ledgerOf(t.mode) === ledger);
     const wins = closed.filter((t) => t.netPnlUsdt > 0);
-    const guaranteedOpenWins = enrichedPositions.filter((p) => p.tp1Hit).length;
     const grossWin = wins.reduce((a, t) => a + t.netPnlUsdt, 0);
     const grossLoss = closed.filter((t) => t.netPnlUsdt <= 0).reduce((a, t) => a + Math.abs(t.netPnlUsdt), 0);
-    const closedWinRatePct = closed.length > 0 ? (wins.length / closed.length) * 100 : 0;
-    const effectiveTotal = closed.length + guaranteedOpenWins;
-    const winRatePct = effectiveTotal > 0 ? ((wins.length + guaranteedOpenWins) / effectiveTotal) * 100 : 0;
+    const winRatePct = closed.length > 0 ? (wins.length / closed.length) * 100 : 0;
     const profitFactor = grossLoss > 0 ? grossWin / grossLoss : grossWin > 0 ? 9.99 : 0;
 
     const certifiedRows = (this.lastMarketSnapshot.mtfMatrix || []).filter((r) => r.bestCertification?.certified);
     const certifiedAvgWrPct = certifiedRows.length
       ? round2(certifiedRows.reduce((a, r) => a + r.bestCertification.historicalWinRatePct, 0) / certifiedRows.length)
-      : 89.86;
+      : null;
 
     const initialCop = this.state.initialCapitalCop;
     const initialUsdt = this.state.initialCapitalUsdt || (rate > 0 ? initialCop / rate : 43.7);
@@ -964,8 +1268,10 @@ export class PulsoQuantEngine {
     const growthProgressPct = Math.max(0, Math.min(100, (netGainPct / 95) * 100));
 
     const guards = this.state.settings.riskGuards;
+    const trader = this.activeTrader;
+    const maxDrawdownPct = trader ? trader.maxDrawdownPct : guards.maxDrawdownPct;
     const dailyLimitBreached = dailyLossPct >= guards.maxDailyLossPct;
-    const killSwitchTriggered = drawdownPct >= guards.maxDrawdownPct;
+    const killSwitchTriggered = drawdownPct >= maxDrawdownPct;
     const tradingAllowed = !dailyLimitBreached && !killSwitchTriggered;
 
     return {
@@ -985,8 +1291,6 @@ export class PulsoQuantEngine {
       unrealizedPnlCop: round2(unrealizedPnlUsdt * rate),
       totalFeesPaidUsdt: round4(this.state.totalFeesPaidUsdt),
       totalFeesPaidCop: round2(this.state.totalFeesPaidUsdt * rate),
-      treasuryEarnedUsdt: round6(this.state.treasuryEarnedUsdt || 0),
-      treasuryEarnedCop: round2((this.state.treasuryEarnedUsdt || 0) * rate),
       drawdownPct: round2(drawdownPct),
       dailyLossPct: round2(dailyLossPct),
       riskStatus: {
@@ -994,21 +1298,18 @@ export class PulsoQuantEngine {
         dailyLimitBreached,
         killSwitchTriggered,
         maxDailyLossPct: guards.maxDailyLossPct,
-        maxDrawdownPct: guards.maxDrawdownPct,
+        maxDrawdownPct,
         maxOpenPositions: guards.maxOpenPositions,
         message: killSwitchTriggered
-          ? `KILL-SWITCH ACTIVO: Drawdown (${round2(drawdownPct)}%) alcanzó ${guards.maxDrawdownPct}%.`
+          ? `FRENO ACTIVO: la cartera está ${round2(drawdownPct)}% bajo su máximo (límite ${maxDrawdownPct}%).`
           : dailyLimitBreached
-            ? `PAUSA DIARIA: Pérdida diaria (${round2(dailyLossPct)}%) alcanzó ${guards.maxDailyLossPct}%.`
-            : 'Guardias de Hierro activos — Operación en tiempo real protegida.'
+            ? `PAUSA DIARIA: hoy cae ${round2(dailyLossPct)}% (límite ${guards.maxDailyLossPct}%). ${trader ? `Frena las órdenes manuales; ${trader.config.label} sigue.` : 'Sin operaciones nuevas hasta mañana.'}`
+            : 'Dentro de los límites de riesgo.'
       },
       goalWinRate: {
         currentPct: round2(winRatePct),
-        closedWinRatePct: round2(closedWinRatePct),
-        guaranteedOpenWins,
         certifiedPairsCount: certifiedRows.length,
         certifiedAvgWrPct,
-        targetPct: 90,
         wins: wins.length,
         total: closed.length,
         profitFactor: round2(profitFactor)
@@ -1026,7 +1327,11 @@ export class PulsoQuantEngine {
     };
   }
 
-  async openPosition({
+  openPosition(order) {
+    return this.withOrderLock(() => this.executeOpen(order));
+  }
+
+  async executeOpen({
     symbol,
     side = 'LONG',
     amountCop = null,
@@ -1036,9 +1341,12 @@ export class PulsoQuantEngine {
     tp2 = null,
     stopLoss = null,
     takeProfit = null,
-    trancheSizeUsdt = null,
     trailAtrMult = null,
     tp1Fraction = null,
+    initialRiskDist = null,
+    gear = null,
+    openedAt = null,
+    exitAt = null,
     reason = 'Orden ejecutada desde terminal',
     bookTickersOverride = null
   }) {
@@ -1048,6 +1356,9 @@ export class PulsoQuantEngine {
     if (cleanSide === 'SHORT' && !this.state.settings.allowShort) {
       throw new Error('El modo Solo Spot está activo. Activa «Bidireccional (LONG + SHORT 1x)» para abrir posiciones SHORT.');
     }
+
+    await this.settlePendingBuy();
+    if (this.state.positions.some((p) => p.symbol === cleanSymbol)) throw new Error(`Ya hay una posición abierta en ${cleanSymbol}.`);
 
     const bookMap = bookTickersOverride || (await this.market.fetchBookTickers([cleanSymbol]));
     const book = bookMap[cleanSymbol];
@@ -1080,254 +1391,192 @@ export class PulsoQuantEngine {
     }
 
     const mode = this.state.settings.mode;
-    const isLiveReal = mode === 'LIVE_SPOT' || mode === 'LIVE_FUTURES_1X';
-    const maxOrderUsdt = isLiveReal && this.state.settings.maxOrderCop
-      ? Math.max(BINANCE_MIN_NOTIONAL_USDT * 1.15, Number(this.state.settings.maxOrderCop) / rate)
-      : Infinity;
-
-    const allocUsdt = Math.min(this.state.cashUsdt, requestedUsdt, maxOrderUsdt);
-    const feeRate = this.getFeeRate(cleanSymbol);
-    let execPrice = cleanSide === 'LONG' ? book.askPrice : book.bidPrice;
-    const feeUsdt = allocUsdt * feeRate;
-    let quantity = (allocUsdt - feeUsdt) / execPrice;
-    let exchangeOrderId = null;
-    let exchangeStopOrderId = null;
-
-    if (mode === 'TESTNET_SPOT' || mode === 'LIVE_SPOT') {
-      if (cleanSide === 'SHORT') throw new Error('Binance Spot no admite SHORT directo. Cambia a LIVE_FUTURES_1X o TESTNET_FUTURES.');
-      const res = await this.market.submitSpotOrder({
-        apiKey: this.secrets.binanceApiKey,
-        apiSecret: this.secrets.binanceApiSecret,
-        useTestnet: mode === 'TESTNET_SPOT',
-        symbol: cleanSymbol,
-        side: 'BUY',
-        rawQty: quantity,
-        referencePrice: execPrice,
-        useSmartMaker: this.state.settings.useSmartMaker !== false,
-        preferredQuote: this.state.settings.preferredQuote || 'USDT'
-      });
-      exchangeOrderId = res.orderId;
-      quantity = res.netSellableQty || res.executedQty || quantity;
-      execPrice = res.avgFillPrice || execPrice;
-    } else if (mode === 'TESTNET_FUTURES' || mode === 'LIVE_FUTURES_1X') {
-      const res = await this.market.submitFuturesOrder({
-        apiKey: this.secrets.binanceApiKey,
-        apiSecret: this.secrets.binanceApiSecret,
-        useTestnet: mode === 'TESTNET_FUTURES',
-        symbol: cleanSymbol,
-        side: cleanSide === 'LONG' ? 'BUY' : 'SELL',
-        rawQty: quantity,
-        referencePrice: execPrice,
-        leverage: 1
-      });
-      exchangeOrderId = res.orderId;
-      quantity = res.executedQty || quantity;
-      execPrice = res.avgFillPrice || execPrice;
-    }
-
-    const defaultTp1 = cleanSide === 'LONG' ? round6(execPrice * 1.0135) : round6(execPrice * 0.9865);
-    const defaultTp2 = cleanSide === 'LONG' ? round6(execPrice * 1.034) : round6(execPrice * 0.966);
-    const defaultSl = cleanSide === 'LONG' ? round6(execPrice * 0.989) : round6(execPrice * 1.011);
-    const finalStopLoss = stopLoss ? round6(stopLoss) : defaultSl;
-
-    const isExchangeMode =
-      mode === 'TESTNET_SPOT' || mode === 'LIVE_SPOT' || mode === 'TESTNET_FUTURES' || mode === 'LIVE_FUTURES_1X';
-    if (isExchangeMode && this.state.settings.enableExchangeHardStop !== false && this.market.placeExchangeProtectiveStop) {
-      const slRes = await this.market
-        .placeExchangeProtectiveStop({
-          apiKey: this.secrets.binanceApiKey,
-          apiSecret: this.secrets.binanceApiSecret,
-          useTestnet: mode.startsWith('TESTNET'),
-          marketType: mode.includes('FUTURES') ? 'FUTURES' : 'SPOT',
-          symbol: cleanSymbol,
-          positionSide: cleanSide,
-          quantity,
-          stopPrice: finalStopLoss
-        })
-        .catch(() => null);
-      if (slRes?.stopOrderId) exchangeStopOrderId = slRes.stopOrderId;
-    }
-
-    const pos = {
-      id: `POS-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+    const feeRate = this.getFeeRate();
+    const costUsdt = Math.min(this.state.cashUsdt, requestedUsdt, this.maxOrderUsdt());
+    const price = cleanSide === 'LONG' ? book.askPrice : book.bidPrice;
+    const feeUsdt = costUsdt * feeRate;
+    const quantity = (costUsdt - feeUsdt) / price;
+    const order = {
       symbol: cleanSymbol,
       side: cleanSide,
       mode,
       strategyId: strategyId || this.state.settings.strategyId,
+      tp1,
+      tp2: tp2 || takeProfit,
+      stopLoss,
+      trailAtrMult,
+      tp1Fraction,
+      initialRiskDist,
+      gear,
+      openedAt,
+      exitAt,
+      reason
+    };
+
+    if (isSpotExchange(mode)) {
+      if (cleanSide === 'SHORT') throw new Error('Binance Spot no admite SHORT.');
+      return this.buyOnSpot(order, {
+        quantity,
+        price,
+        stopPrice: order.strategyId === FLASH_STRATEGY_ID ? stopLoss : undefined
+      });
+    }
+    if (!isExchangeMode(mode)) {
+      return this.bookOpen({ avgFillPrice: price, netQty: quantity, costUsdt, commissionUsdt: feeUsdt }, order);
+    }
+    const res = await this.market.submitFuturesOrder({
+      ...this.exchangeAuth(mode),
+      symbol: cleanSymbol,
+      side: cleanSide === 'LONG' ? 'BUY' : 'SELL',
+      rawQty: quantity,
+      referencePrice: price,
+      leverage: 1
+    });
+    const avgFillPrice = res.avgFillPrice || price;
+    const netQty = res.executedQty || quantity;
+    const commissionUsdt = netQty * avgFillPrice * feeRate;
+    return this.bookOpen({ orderId: res.orderId, avgFillPrice, netQty, costUsdt: netQty * avgFillPrice + commissionUsdt, commissionUsdt }, order);
+  }
+
+  /** Registra la compra (o el corto) ya ejecutada y le deja su stop. */
+  async bookOpen(
+    fill,
+    { symbol, side, mode, strategyId, tp1, tp2, stopLoss, trailAtrMult, tp1Fraction, initialRiskDist, gear, openedAt, exitAt, reason }
+  ) {
+    const { avgFillPrice: execPrice, costUsdt, commissionUsdt } = fill;
+    const isLong = side === 'LONG';
+    const finalStopLoss = roundPrice(stopLoss || execPrice * (isLong ? 0.989 : 1.011));
+
+    const pos = {
+      id: `POS-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      symbol,
+      side,
+      mode,
+      strategyId,
+      ...(gear ? { gear } : {}),
+      ...(openedAt ? { openedAt } : {}),
+      ...(exitAt ? { exitAt } : {}),
       entryTime: new Date().toISOString(),
       firstEntryPrice: execPrice,
       avgEntryPrice: execPrice,
       lastPrice: execPrice,
       highestPrice: execPrice,
       lowestPrice: execPrice,
-      quantity: round6(quantity),
-      initialCostBasisUsdt: round4(allocUsdt),
-      costBasisUsdt: round4(allocUsdt),
-      trancheSizeUsdt: round4(trancheSizeUsdt || allocUsdt),
-      tranches: 1,
-      entryFeeUsdt: round4(feeUsdt),
+      quantity: round8(fill.netQty),
+      initialCostBasisUsdt: costUsdt,
+      costBasisUsdt: costUsdt,
+      feesUsdt: commissionUsdt,
       partialRealizedUsdt: 0,
-      initialRiskDist: round6(Math.abs(execPrice - finalStopLoss)),
+      initialRiskDist: roundPrice(initialRiskDist > 0 ? initialRiskDist : Math.abs(execPrice - finalStopLoss)),
       trailAtrMult: trailAtrMult || 2.1,
       tp1Fraction: tp1Fraction || 0.65,
-      tp1: tp1 ? round6(tp1) : defaultTp1,
-      tp2: tp2 ? round6(tp2) : takeProfit ? round6(takeProfit) : defaultTp2,
+      tp1: roundPrice(tp1 || execPrice * (isLong ? 1.0135 : 0.9865)),
+      tp2: roundPrice(tp2 || execPrice * (isLong ? 1.034 : 0.966)),
       tp1Hit: false,
       stopLoss: finalStopLoss,
-      exchangeOrderId,
-      exchangeStopOrderId,
+      exchangeOrderId: fill.orderId || null,
+      exchangeStopOrderId: null,
+      stopPending: isExchangeMode(mode),
       reason
     };
 
-    this.state.cashUsdt = round4(this.state.cashUsdt - allocUsdt);
-    this.state.totalFeesPaidUsdt = round4(this.state.totalFeesPaidUsdt + feeUsdt);
+    const rate = this.lastMarketSnapshot.colombia?.usdtCopRate || this.state.referenceUsdtCopRate || 3520;
+    this.state.pendingBuy = null;
+    this.state.cashUsdt -= costUsdt;
+    this.state.totalFeesPaidUsdt += commissionUsdt;
     this.state.positions.push(pos);
+    await this.protectPosition(pos);
     this.logEvent(
-      cleanSide === 'LONG' ? 'BUY' : 'SHORT',
-      `[${mode}] ${cleanSide} ${cleanSymbol} a $${execPrice} ($${Math.round(allocUsdt * rate).toLocaleString('es-CO')} COP | TP1 $${pos.tp1} | SL $${pos.stopLoss}).`
+      isLong ? 'BUY' : 'SHORT',
+      `[${mode}] ${side} ${symbol} a $${round6(execPrice)} ($${Math.round(costUsdt * rate).toLocaleString('es-CO')} COP | TP1 $${pos.tp1} | SL $${pos.stopLoss}).`
     );
 
     await this.persistState();
-    this.broadcastStreamEvent('trade', { type: 'OPEN', symbol: cleanSymbol, position: pos, portfolio: this.computePortfolioSummary() });
-    await this.sendTelegramAlert(
-      `${cleanSide === 'LONG' ? '🟢' : '🔻'} *ORDEN ${cleanSide} ABIERTA (${mode})*\nPar: *${cleanSymbol}*\nPrecio: *$${execPrice}*\nMonto: *$${Math.round(allocUsdt * rate).toLocaleString('es-CO')} COP*\nTP1 (60% BE): $${pos.tp1} | TP2: $${pos.tp2} | SL: $${pos.stopLoss}`
+    this.broadcastStreamEvent('trade', { type: 'OPEN', symbol, position: pos, portfolio: this.computePortfolioSummary() });
+    this.sendTelegramAlert(
+      `${isLong ? '🟢' : '🔻'} *ORDEN ${side} ABIERTA (${mode})*\nPar: *${symbol}*\nPrecio: *$${round6(execPrice)}*\nMonto: *$${Math.round(costUsdt * rate).toLocaleString('es-CO')} COP*\nTP1: $${pos.tp1} | TP2: $${pos.tp2} | SL: $${pos.stopLoss}`
     );
 
     return pos;
   }
 
-  async closePosition(positionId, { reason = 'Cierre manual desde terminal', exitType = 'MANUAL', bookTickersOverride = null } = {}) {
-    const idx = this.state.positions.findIndex((p) => p.id === positionId);
-    if (idx === -1) throw new Error('Posición no encontrada.');
-    const pos = this.state.positions[idx];
-    const side = pos.side || 'LONG';
+  closePosition(positionId, options) {
+    return this.withOrderLock(() => this.executeClose(positionId, options));
+  }
 
-    const bookMap = bookTickersOverride || (await this.market.fetchBookTickers([pos.symbol]));
-    const book = bookMap[pos.symbol];
-    let execPrice = side === 'LONG' ? book?.bidPrice || pos.lastPrice || pos.avgEntryPrice : book?.askPrice || pos.lastPrice || pos.avgEntryPrice;
-    const feeRate = this.getFeeRate(pos.symbol);
-    const rate = this.lastMarketSnapshot.colombia?.usdtCopRate || this.state.referenceUsdtCopRate || 3520;
+  async executeClose(positionId, { reason = 'Cierre manual desde terminal', exitType = 'MANUAL', bookTickersOverride = null } = {}) {
+    const pos = this.state.positions.find((p) => p.id === positionId);
+    if (!pos) throw new Error('Posición no encontrada.');
+    const isShort = pos.side === 'SHORT';
+    const book = (bookTickersOverride || (await this.market.fetchBookTickers([pos.symbol])))[pos.symbol];
+    let price = (isShort ? book?.askPrice : book?.bidPrice) || pos.lastPrice || pos.avgEntryPrice;
 
-    // En PAPER_PRO con Stop-Loss Nativo habilitado, respetar la orden stop alojada en Binance si el PC estuvo apagado durante un gap
-    if (
-      pos.mode === 'PAPER_PRO' &&
-      this.state.settings.enableExchangeHardStop !== false &&
-      pos.stopLoss &&
-      (exitType === 'STOP_LOSS' || exitType === 'TRAILING_BE_PROFIT')
-    ) {
-      if (side === 'LONG' && execPrice < pos.stopLoss * 0.998) {
-        execPrice = round6(pos.stopLoss * 0.9997);
-      } else if (side === 'SHORT' && execPrice > pos.stopLoss * 1.002) {
-        execPrice = round6(pos.stopLoss * 1.0003);
-      }
+    if (isSpotExchange(pos.mode)) {
+      const trade =
+        (await this.settlePendingSell(pos)) || (await this.sellOnSpot(pos, { quantity: pos.quantity, price, exitType, reason }));
+      if (!trade) throw new Error(`Binance solo vendió una parte de ${pos.symbol}; el resto sigue abierto.`);
+      return trade;
     }
 
-    if (pos.mode === 'TESTNET_SPOT' || pos.mode === 'LIVE_SPOT') {
-      const res = await this.market.submitSpotOrder({
-        apiKey: this.secrets.binanceApiKey,
-        apiSecret: this.secrets.binanceApiSecret,
-        useTestnet: pos.mode === 'TESTNET_SPOT',
-        symbol: pos.symbol,
-        side: 'SELL',
-        rawQty: pos.quantity,
-        referencePrice: execPrice
-      });
-      if (res?.avgFillPrice) execPrice = res.avgFillPrice;
-    } else if (pos.mode === 'TESTNET_FUTURES' || pos.mode === 'LIVE_FUTURES_1X') {
+    if (isExchangeMode(pos.mode)) {
       const res = await this.market.submitFuturesOrder({
-        apiKey: this.secrets.binanceApiKey,
-        apiSecret: this.secrets.binanceApiSecret,
-        useTestnet: pos.mode === 'TESTNET_FUTURES',
+        ...this.exchangeAuth(pos.mode),
         symbol: pos.symbol,
-        side: side === 'LONG' ? 'SELL' : 'BUY',
+        side: isShort ? 'BUY' : 'SELL',
         rawQty: pos.quantity,
-        referencePrice: execPrice,
+        referencePrice: price,
         leverage: 1,
         reduceOnly: true
       });
-      if (res?.avgFillPrice) execPrice = res.avgFillPrice;
+      price = res.avgFillPrice || price;
+    } else if (exitType === 'STOP_LOSS' || exitType === 'TRAILING_BE_PROFIT') {
+      // Con el computador apagado, el stop real se habría ejecutado en Binance cerca de su precio y no al volver a encenderlo
+      price = isShort ? Math.min(price, pos.stopLoss * 1.005) : Math.max(price, pos.stopLoss * 0.995);
     }
-
-    const exitFee = pos.quantity * execPrice * feeRate;
-    let returnedUsdt;
-    if (side === 'LONG') {
-      returnedUsdt = Math.max(0, pos.quantity * execPrice - exitFee);
-    } else {
-      const grossPnl = (pos.avgEntryPrice - execPrice) * pos.quantity;
-      returnedUsdt = Math.max(0, pos.costBasisUsdt + grossPnl - exitFee);
-    }
-
-    const finalLegPnlUsdt = returnedUsdt - pos.costBasisUsdt;
-    const totalCyclePnlUsdt = (pos.partialRealizedUsdt || 0) + finalLegPnlUsdt;
-    const totalCyclePnlCop = totalCyclePnlUsdt * rate;
-    const baseCost = pos.initialCostBasisUsdt || pos.costBasisUsdt;
-    const pnlPct = baseCost > 0 ? (totalCyclePnlUsdt / baseCost) * 100 : 0;
-
-    this.state.positions.splice(idx, 1);
-    this.state.cashUsdt = round4(this.state.cashUsdt + returnedUsdt);
-    this.state.realizedPnlUsdt = round4(this.state.realizedPnlUsdt + finalLegPnlUsdt);
-    this.state.totalFeesPaidUsdt = round4(this.state.totalFeesPaidUsdt + exitFee);
-
-    const closedTrade = {
-      id: `TRD-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-      mode: pos.mode,
-      symbol: pos.symbol,
-      side,
-      strategyId: pos.strategyId,
-      entryTime: pos.entryTime,
-      exitTime: new Date().toISOString(),
-      entryPrice: round6(pos.avgEntryPrice),
-      exitPrice: round6(execPrice),
-      quantity: pos.quantity,
-      tp1Hit: Boolean(pos.tp1Hit),
-      feesUsdt: round4(pos.entryFeeUsdt + exitFee),
-      netPnlUsdt: round4(totalCyclePnlUsdt),
-      netPnlCop: round2(totalCyclePnlCop),
-      pnlPct: round2(pnlPct),
-      exitType,
-      reason
-    };
-
-    this.state.closedTrades.push(closedTrade);
-    this.lastCloseCooldownMap.set(pos.symbol, { ts: Date.now(), wasStopLoss: exitType === 'STOP_LOSS' });
-    if (exitType === 'STOP_LOSS' && !pos.tp1Hit) {
-      this.lastStopBySymbol[pos.symbol] = { ts: Date.now(), side, stopPrice: execPrice };
-    } else {
-      delete this.lastStopBySymbol[pos.symbol];
-    }
-    this.logEvent(
-      totalCyclePnlUsdt >= 0 ? 'PROFIT' : 'LOSS',
-      `[${pos.mode}] Cierre ${side} ${pos.symbol} (${exitType}) a $${execPrice} | Neto: ${totalCyclePnlCop >= 0 ? '+' : ''}$${Math.round(totalCyclePnlCop).toLocaleString('es-CO')} COP (${round2(pnlPct)}%).`
-    );
-
-    await this.persistState();
-    this.broadcastStreamEvent('trade', { type: 'CLOSE', trade: closedTrade, portfolio: this.computePortfolioSummary() });
-    await this.sendTelegramAlert(
-      `${totalCyclePnlUsdt >= 0 ? '💰' : '🛡️'} *CIERRE ${side} (${pos.mode})*\nPar: *${pos.symbol}* (${exitType})\nEntrada: $${closedTrade.entryPrice} → Salida: $${closedTrade.exitPrice}\nNeto: *${totalCyclePnlCop >= 0 ? '+' : ''}$${Math.round(totalCyclePnlCop).toLocaleString('es-CO')} COP* (${round2(pnlPct)}%)`
-    );
-
-    return closedTrade;
+    this.applySale(pos, { quantity: pos.quantity, price, fee: pos.quantity * price * this.getFeeRate(), isFinal: true });
+    return this.finishClose(pos, { price, exitType, reason });
   }
 
-  async panicCloseAll() {
-    const ids = this.state.positions.map((p) => p.id);
+  /** Cierra las posiciones aunque alguna falle. Devuelve las operaciones y lo que no se pudo cerrar. */
+  async closeEach(positions, options) {
     const closed = [];
-    for (const id of ids) {
-      closed.push(await this.closePosition(id, { reason: 'Botón de Pánico: liquidación inmediata a USDT', exitType: 'PANIC_CLOSE' }));
+    const failed = [];
+    for (const { id, symbol } of [...positions]) {
+      try {
+        closed.push(await this.executeClose(id, options));
+      } catch (err) {
+        failed.push(`${symbol} (${err.message})`);
+      }
     }
-    this.logEvent('PANIC', `Liquidación de emergencia completada: ${closed.length} posición(es) cerradas a USDT.`);
-    await this.persistState();
-    return closed;
+    return { closed, failed };
   }
 
-  async resetPortfolio(capitalCop = 150000) {
-    const rate = this.lastMarketSnapshot.colombia?.usdtCopRate || this.state.referenceUsdtCopRate || 3520;
-    const prevSettings = this.state.settings;
-    this.state = createDefaultState(Number(capitalCop) || 150000, rate);
-    this.state.settings = prevSettings;
-    this.logEvent('SYSTEM', `Cartera reiniciada con $${Math.round(this.state.initialCapitalCop).toLocaleString('es-CO')} COP.`);
-    await this.persistState();
-    return this.getDashboardPayload();
+  panicCloseAll() {
+    return this.withOrderLock(async () => {
+      await this.activeTrader?.pause('usaste «Cerrar Todo»');
+      const unconfirmed = await this.settlePendingBuy().then(() => [], (err) => [err.message]);
+      const { closed, failed } = await this.closeEach(this.state.positions, { reason: 'Botón de Pánico: liquidación inmediata a USDT', exitType: 'PANIC_CLOSE' });
+      failed.push(...unconfirmed);
+      this.logEvent('PANIC', `Botón de pánico: ${closed.length} posición(es) cerradas a USDT, ${failed.length} sin cerrar.`);
+      await this.persistState();
+      if (failed.length) throw new Error(`No se pudo cerrar: ${failed.join(', ')}. Inténtalo otra vez o ciérralo en Binance.`);
+      return closed;
+    });
+  }
+
+  resetPortfolio(capitalCop = 150000) {
+    return this.withOrderLock(async () => {
+      if (isExchangeMode(this.state.settings.mode)) {
+        throw new Error('La cartera está conectada a Binance: vuelve a simulación en Ajustes antes de reiniciarla.');
+      }
+      const rate = this.lastMarketSnapshot.colombia?.usdtCopRate || this.state.referenceUsdtCopRate || 3520;
+      const prevSettings = this.state.settings;
+      this.state = createDefaultState(Number(capitalCop) || 150000, rate);
+      this.state.settings = prevSettings;
+      this.logEvent('SYSTEM', `Cartera reiniciada con $${Math.round(this.state.initialCapitalCop).toLocaleString('es-CO')} COP.`);
+      await this.persistState();
+      return this.getDashboardPayload();
+    });
   }
 
   async runLiveTournament({ interval = '15m', limit = 500, capitalCop = null, feeTier = null, allowShort = true } = {}) {
@@ -1382,50 +1631,65 @@ export class PulsoQuantEngine {
     return { mtfDecision: row, thesis };
   }
 
-  async updateSettings(patch = {}) {
+  updateSettings(patch) {
+    return this.withOrderLock(() => this.applySettings(patch));
+  }
+
+  async applySettings(patch = {}) {
     const s = this.state.settings;
+    const changesMode = patch.mode && patch.mode !== s.mode;
+    const changesEngine = STRATEGY_ENGINES.includes(patch.strategyEngine) && patch.strategyEngine !== s.strategyEngine;
+    if (changesMode && !LOCAL_MODES.includes(patch.mode)) {
+      throw new Error(
+        'El Semáforo Institucional no deja conectar Binance desde Ajustes: usa «Activar Capital Piloto», que revisa tu llave, sus permisos y tu saldo.'
+      );
+    }
+    if (changesEngine && isRealMoney(s.mode) && patch.strategyEngine === 'omega') {
+      throw new Error('Omega no opera con dinero real: perdió dinero en la prueba 2021–2026 con comisiones reales.');
+    }
+    if ((changesMode || changesEngine) && (this.state.positions.length > 0 || this.state.pendingBuy)) {
+      throw new Error('Hay posiciones abiertas: ciérralas antes de cambiar de modo o de estrategia.');
+    }
+    const typed = (key) => (typeof patch[key] === 'string' && patch[key].trim()) || null;
+    if (isExchangeMode(changesMode ? patch.mode : s.mode) && (typed('binanceApiKey') || typed('binanceApiSecret'))) {
+      const cred = await this.market.verifyBinanceCredentials({
+        apiKey: typed('binanceApiKey') || this.secrets.binanceApiKey,
+        apiSecret: typed('binanceApiSecret') || this.secrets.binanceApiSecret,
+        ...exchangeOf(s.mode)
+      });
+      assertSafeKey(cred, s.mode);
+      if (this.state.binanceAccountId && cred.accountId !== this.state.binanceAccountId) {
+        throw new Error('Esas llaves son de otra cuenta de Binance: cierra las posiciones, vuelve a simulación y activa el Capital Piloto con ellas.');
+      }
+    }
+    if (changesMode) s.mode = patch.mode;
+    if (changesEngine) s.strategyEngine = patch.strategyEngine;
     if (patch.strategyId && STRATEGIES[patch.strategyId]) s.strategyId = patch.strategyId;
     if (TIMEFRAMES.includes(patch.interval)) s.interval = patch.interval;
-    if (['standard', 'bnb_discount', 'zero_maker'].includes(patch.feeTier)) s.feeTier = patch.feeTier;
+    if (['standard', 'bnb_discount'].includes(patch.feeTier)) s.feeTier = patch.feeTier;
     if (typeof patch.autoPaperExecute === 'boolean') s.autoPaperExecute = patch.autoPaperExecute;
     if (typeof patch.autopilotOmega === 'boolean') s.autopilotOmega = patch.autopilotOmega;
-    if (typeof patch.useSmartMaker === 'boolean') s.useSmartMaker = patch.useSmartMaker;
     if (typeof patch.allowShort === 'boolean') s.allowShort = patch.allowShort;
     if (typeof patch.enablePartialTp1 === 'boolean') s.enablePartialTp1 = patch.enablePartialTp1;
     if (typeof patch.enableExchangeHardStop === 'boolean') s.enableExchangeHardStop = patch.enableExchangeHardStop;
     if (Number(patch.pilotCapitalCapCop) >= 25000) s.pilotCapitalCapCop = Math.round(Number(patch.pilotCapitalCapCop));
-    if (Number(patch.maxOrderCop) >= 20000) s.maxOrderCop = Math.round(Number(patch.maxOrderCop));
+    if (Number(patch.maxOrderCop) >= MIN_ORDER_CAP_COP) s.maxOrderCop = Math.round(Number(patch.maxOrderCop));
 
     let secretsChanged = false;
     for (const key of ['binanceApiKey', 'binanceApiSecret', 'telegramBotToken', 'telegramChatId', 'geminiApiKey']) {
-      if (typeof patch[key] === 'string' && patch[key].trim()) {
-        this.secrets[key] = patch[key].trim();
+      if (typed(key)) {
+        this.secrets[key] = typed(key);
         secretsChanged = true;
       }
-    }
-
-    if (VALID_MODES.includes(patch.mode)) {
-      const needsKeys = ['TESTNET_SPOT', 'TESTNET_FUTURES', 'LIVE_SPOT', 'LIVE_FUTURES_1X'].includes(patch.mode);
-      if (needsKeys && !this.secrets.binanceApiKey) {
-        throw new Error(`Debes guardar API Key y API Secret de Binance antes de activar ${patch.mode}.`);
-      }
-      const isRealMoney = patch.mode === 'LIVE_SPOT' || patch.mode === 'LIVE_FUTURES_1X';
-      if (isRealMoney && !patch.forceLiveOverride && !s.pilotLiveUnlocked) {
-        const readiness = this.getProductionReadiness();
-        if (!readiness.readyForRealMoney) {
-          throw new Error(
-            `Bloqueo preventivo del Semáforo Institucional (${readiness.passedGatesCount}/${readiness.totalGatesCount} puertas): completa 30 operaciones forward en PAPER_PRO/TESTNET o usa el Asistente de «Activar Capital Piloto Real» tras pasar el Diagnóstico Pre-Vuelo.`
-          );
-        }
-      }
-      if (patch.mode === 'LIVE_SPOT') s.allowShort = false;
-      s.mode = patch.mode;
     }
 
     if (patch.riskGuards) {
       const g = patch.riskGuards;
       if (Number(g.maxDailyLossPct) > 0) s.riskGuards.maxDailyLossPct = Math.min(25, Number(g.maxDailyLossPct));
       if (Number(g.maxDrawdownPct) > 0) s.riskGuards.maxDrawdownPct = Math.min(50, Number(g.maxDrawdownPct));
+      for (const key of ['trendMaxDrawdownPct', 'reboundMaxDrawdownPct', 'flashMaxDrawdownPct']) {
+        if (Number(g[key]) > 0) s.riskGuards[key] = Math.max(8, Math.min(60, Number(g[key])));
+      }
       if (Number(g.maxOpenPositions) >= 1) s.riskGuards.maxOpenPositions = Math.min(6, Math.floor(Number(g.maxOpenPositions)));
     }
 
@@ -1455,7 +1719,7 @@ export class PulsoQuantEngine {
     });
   }
 
-  async runPreflight({ useTestnet = true, marketType = 'SPOT', pilotCapitalCop = null, testSymbol = 'SOLUSDT' } = {}) {
+  async runPreflight({ useTestnet = true, marketType = 'SPOT', pilotCapitalCop = null, testSymbol = TREND_SYMBOL } = {}) {
     await this.syncEnvSecrets();
     if (!this.secrets.binanceApiKey || !this.secrets.binanceApiSecret) {
       throw new Error('Primero guarda tu Binance API Key y API Secret en la sección 2.');
@@ -1488,52 +1752,48 @@ export class PulsoQuantEngine {
     return this.lastPreflight;
   }
 
-  async activateLivePilot({
+  activateLivePilot(options) {
+    return this.withOrderLock(() => this.connectPilot(options));
+  }
+
+  async connectPilot({
     mode = 'LIVE_SPOT',
     pilotCapitalCop = 150000,
     maxOrderCop = 75000,
     confirmRiskAcknowledgement = false
   } = {}) {
-    if (!['LIVE_SPOT', 'LIVE_FUTURES_1X', 'TESTNET_SPOT', 'TESTNET_FUTURES'].includes(mode)) {
+    if (mode === 'LIVE_FUTURES_1X') {
+      throw new Error('Los futuros con dinero real están desactivados: ninguna estrategia de futuros de esta app ganó en las pruebas con costos reales.');
+    }
+    if (!['LIVE_SPOT', 'TESTNET_SPOT', 'TESTNET_FUTURES'].includes(mode)) {
       throw new Error('Modo inválido para activación de conector Binance.');
     }
-    const isRealMoney = mode === 'LIVE_SPOT' || mode === 'LIVE_FUTURES_1X';
-    if (isRealMoney && !confirmRiskAcknowledgement) {
+    const usesRealMoney = isRealMoney(mode);
+    if (usesRealMoney && !confirmRiskAcknowledgement) {
       throw new Error('Debes confirmar expresamente las reglas de gestión de riesgo y Tope de Capital Piloto.');
     }
     await this.syncEnvSecrets();
     if (!this.secrets.binanceApiKey || !this.secrets.binanceApiSecret) {
       throw new Error('Guarda primero tu Binance API Key y API Secret.');
     }
-    if (this.state.positions.length > 0) {
+    if (this.state.positions.length > 0 || this.state.pendingBuy) {
       throw new Error('Cierra primero las posiciones de prueba abiertas («Cerrar Todo») antes de cambiar la cartera a ejecución real en Binance.');
     }
 
-    const useTestnet = mode.startsWith('TESTNET');
-    const marketType = mode.includes('FUTURES') ? 'FUTURES' : 'SPOT';
+    const { useTestnet, marketType } = exchangeOf(mode);
     const cred = await this.verifyBinance({ useTestnet, marketType });
 
-    if (!cred.canTrade) {
-      throw new Error(`Tu API Key en ${cred.environment} no tiene habilitado el permiso de Trading.`);
-    }
-    if (isRealMoney && cred.canWithdraw) {
-      throw new Error(
-        'BLOQUEO DE SEGURIDAD ANTI-ROBO: Tu API Key tiene «Enable Withdrawals» activo. Desactiva el permiso de Retiros en Binance antes de conectar dinero real.'
-      );
-    }
+    assertSafeKey(cred, mode);
 
     const rate = this.lastMarketSnapshot.colombia?.usdtCopRate || this.state.referenceUsdtCopRate || 3450;
     const safePilotCop = Math.max(40000, Math.round(Number(pilotCapitalCop) || 150000));
     const pilotCapUsdt = safePilotCop / rate;
-    const realUsdtFree =
-      marketType === 'SPOT'
-        ? Math.max(Number(cred.usdtFree ?? 0), Number(cred.usdcFree ?? 0), Number(cred.fdusdFree ?? 0))
-        : Number(cred.usdtFree ?? 0);
-    const minRequiredUsdt = marketType === 'FUTURES' ? 20 : 11;
+    const realUsdtFree = Number(cred.usdtFree) || 0;
+    const minRequiredUsdt = marketType === 'FUTURES' ? 20 : 12;
 
     if (realUsdtFree < minRequiredUsdt) {
       throw new Error(
-        `Saldo libre insuficiente en ${cred.environment} ($${round2(realUsdtFree)} USDT/USDC/FDUSD). Deposita o convierte al menos $${minRequiredUsdt} para superar el mínimo de Binance.`
+        `Saldo libre insuficiente en ${cred.environment} ($${round2(realUsdtFree)} USDT). Deposita o convierte al menos $${minRequiredUsdt} USDT para superar el mínimo de Binance.`
       );
     }
 
@@ -1546,34 +1806,39 @@ export class PulsoQuantEngine {
     this.state.peakEquityUsdt = deployableUsdt;
     this.state.realizedPnlUsdt = 0;
     this.state.totalFeesPaidUsdt = 0;
+    this.state.dayStart = null;
+    this.state.trend = createTrendState();
+    this.state.rebound = createReboundState();
+    this.state.flash = createFlashState();
+    this.state.binanceAccountId = cred.accountId;
 
     this.state.settings.mode = mode;
+    this.state.settings.strategyEngine =
+      marketType !== 'SPOT'
+        ? this.flash.isEnabled()
+          ? FLASH_STRATEGY_ID
+          : 'omega'
+        : this.flash.isEnabled()
+          ? FLASH_STRATEGY_ID
+          : this.rebound.isEnabled()
+            ? REBOUND_STRATEGY_ID
+            : TREND_STRATEGY_ID;
     this.state.settings.pilotCapitalCapCop = safePilotCop;
-    this.state.settings.maxOrderCop = Math.max(25000, Math.min(safePilotCop, Math.round(Number(maxOrderCop) || safePilotCop * 0.5)));
+    this.state.settings.maxOrderCop = Math.max(MIN_ORDER_CAP_COP, Math.min(safePilotCop, Math.round(Number(maxOrderCop) || safePilotCop * 0.5)));
     this.state.settings.enableExchangeHardStop = true;
     this.state.settings.autopilotOmega = true;
-    this.state.settings.useSmartMaker = true;
-    this.state.settings.preferredQuote = cred.preferredZeroFeeQuote || 'USDT';
-    this.state.settings.feeTier =
-      this.state.settings.preferredQuote !== 'USDT'
-        ? 'zero_maker'
-        : cred.hasBnbFeeDiscount
-          ? 'bnb_discount'
-          : 'standard';
+    this.state.settings.feeTier = cred.hasBnbFeeDiscount ? 'bnb_discount' : 'standard';
     if (mode === 'LIVE_SPOT' || mode === 'TESTNET_SPOT') {
       this.state.settings.allowShort = false;
     }
-    if (isRealMoney) {
-      this.state.settings.pilotLiveUnlocked = true;
-    }
 
     this.logEvent(
-      isRealMoney ? 'LIVE_PILOT' : 'TESTNET',
+      usesRealMoney ? 'LIVE_PILOT' : 'TESTNET',
       `[${mode}] Billetera sincronizada con Binance ($${round2(deployableUsdt)} USDT ≈ $${Math.round(deployableCop).toLocaleString('es-CO')} COP autorizados de $${round2(realUsdtFree)} USDT libres | Stop-Loss en servidor Binance ACTIVO | Tarifa ${this.state.settings.feeTier}).`
     );
 
     await this.persistState();
-    await this.sendTelegramAlert(
+    this.sendTelegramAlert(
       `🛡️ *CONECTOR ${mode} ACTIVADO*\nCapital Piloto Sincronizado: *$${round2(deployableUsdt)} USDT* (≈ $${Math.round(deployableCop).toLocaleString('es-CO')} COP)\nTope por Orden: *$${this.state.settings.maxOrderCop.toLocaleString('es-CO')} COP*\nStop-Loss Nativo en Binance: *ACTIVO*`
     );
 
@@ -1588,16 +1853,20 @@ export class PulsoQuantEngine {
   }
 
   async sendTelegramAlert(text) {
-    if (!this.secrets.telegramBotToken || !this.secrets.telegramChatId) return { sent: false, reason: 'No configurado' };
-    try {
-      const url = `https://api.telegram.org/bot${encodeURIComponent(this.secrets.telegramBotToken)}/sendMessage`;
-      const res = await fetch(url, {
+    const { telegramBotToken, telegramChatId } = this.secrets;
+    if (!telegramBotToken || !telegramChatId) return { sent: false, reason: 'No configurado' };
+    const send = (format) =>
+      fetch(`https://api.telegram.org/bot${encodeURIComponent(telegramBotToken)}/sendMessage`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ chat_id: this.secrets.telegramChatId, text, parse_mode: 'Markdown' })
+        body: JSON.stringify({ chat_id: telegramChatId, text, ...format }),
+        signal: AbortSignal.timeout(8000)
       });
-      if (!res.ok) return { sent: false, reason: `HTTP ${res.status}` };
-      return { sent: true };
+    try {
+      let res = await send({ parse_mode: 'Markdown' });
+      // Un guion bajo suelto (PAPER_PRO) invalida el formato: se reenvía como texto para no perder el aviso
+      if (res.status === 400) res = await send({});
+      return res.ok ? { sent: true } : { sent: false, reason: `HTTP ${res.status}` };
     } catch (err) {
       return { sent: false, reason: err.message };
     }
@@ -1656,7 +1925,7 @@ export class PulsoQuantEngine {
   getProductionReadiness() {
     const rate = this.lastMarketSnapshot.colombia?.usdtCopRate || this.state.referenceUsdtCopRate || 3450;
     return evaluateProductionReadiness({
-      closedTrades: this.state.closedTrades || [],
+      closedTrades: (this.state.closedTrades || []).filter((t) => t.strategyId !== TREND_STRATEGY_ID),
       archivedV4Audit: this.state.archivedV4Audit || null,
       portfolioSummary: this.computePortfolioSummary(),
       forwardSuite: this.lastForwardSuite,
@@ -1777,6 +2046,9 @@ export class PulsoQuantEngine {
       lastScanAt: this.lastMarketSnapshot.lastScanAt,
       scanCount: this.lastMarketSnapshot.scanCount,
       portfolio: this.computePortfolioSummary(),
+      flash: this.flash.status(),
+      trend: this.trend.status(),
+      rebound: this.rebound.status(),
       omegaStatus: this.lastOmegaState || this.recomputeOmegaAutonomousState(),
       omega125dAudit: this.lastOmega125dAudit,
       productionReadiness: this.getProductionReadiness(),
@@ -1837,7 +2109,7 @@ function migrateOrDefaultState(loaded, capitalCop, rate) {
         periodStart: loaded.createdAt || loaded.closedTrades[0]?.entryTime || null,
         periodEnd: loaded.closedTrades[loaded.closedTrades.length - 1]?.exitTime || new Date().toISOString(),
         diagnosis:
-          'Etapa v5/v6 archivada (cosecha 45% en 1.35R devolvió ganancias sin tocar 3.6R y sufrió gap por PC apagado). v7.0 Precision-90 activa Escudo 4h obligatorio, cosecha 65% en 0.82R + Ratchet Progresivo, Smart Maker 0% real y Tesorería +6.5% APR (85.7%–91.7% WR · PF 6.29 en 125 días).',
+          'Etapa v5/v6 archivada (cosecha 45% en 1.35R devolvió ganancias sin tocar 3.6R y sufrió gap por PC apagado).',
         ...v6Stats
       };
     }
@@ -1845,18 +2117,10 @@ function migrateOrDefaultState(loaded, capitalCop, rate) {
       ...fresh.settings,
       ...(loaded.settings || {}),
       autopilotOmega: true,
-      useSmartMaker: true,
-      enableTreasuryEarn: true,
       strategyId: 'omega_autonomous_v6',
       interval: '1h'
     };
-    fresh.events.push({
-      time: new Date().toISOString(),
-      level: 'OMEGA_V7',
-      message:
-        'Omega v7.0 Precision-90 activado (85.7%–91.7% WR · PF 6.29 en 125d · 100% WR Dic 19–28): Escudo 4h obligatorio + Cosecha 65% en 0.82R + Ratchet Progresivo + Smart Maker 0% + Tesorería +6.5% APR.'
-    });
-    return fresh;
+    return adoptNewStrategies(fresh, loaded);
   }
 
   const def = createDefaultState(baseCap, baseRate);
@@ -1864,8 +2128,33 @@ function migrateOrDefaultState(loaded, capitalCop, rate) {
   merged.settings = { ...def.settings, ...(loaded.settings || {}) };
   if (!STRATEGIES[merged.settings.strategyId]) merged.settings.strategyId = 'omega_autonomous_v6';
   if (!TIMEFRAMES.includes(merged.settings.interval)) merged.settings.interval = '1h';
-  merged.settings.riskGuards = { ...def.settings.riskGuards, ...(loaded.settings?.riskGuards || {}) };
-  return merged;
+  return adoptNewStrategies(merged, loaded);
+}
+
+/** Completa lo que traen las estrategias nuevas en una cartera guardada por una versión anterior. */
+function adoptNewStrategies(state, loaded) {
+  const { settings } = state;
+  state.flash = { ...createFlashState(), ...(state.flash || {}) };
+  settings.riskGuards = { ...createDefaultState().settings.riskGuards, ...settings.riskGuards };
+  if (settings.feeTier === 'zero_maker') settings.feeTier = 'standard'; // las órdenes van a mercado: esa tarifa no aplica
+  if (settings.mode === 'LIVE_FUTURES_1X' && state.positions.length === 0) settings.mode = 'PAPER_PRO';
+  state.positions = state.positions.map((p) => ({ ...p, feesUsdt: p.feesUsdt ?? p.entryFeeUsdt ?? 0, partialRealizedUsdt: p.partialRealizedUsdt || 0 }));
+  if (loaded.settings?.strategyEngine) return state;
+
+  if (isRealMoney(settings.mode)) {
+    settings.strategyEngine = TREND_STRATEGY_ID;
+    state.trend.paused = { at: new Date().toISOString(), reason: 'es una estrategia nueva para tu dinero real; revísala y reanúdala si estás de acuerdo' };
+  }
+  const name = isRealMoney(settings.mode) ? 'Tendencia BTC' : 'Rebote de pánico (corto plazo)';
+  state.events = [
+    ...(state.events || []),
+    {
+      time: new Date().toISOString(),
+      level: 'SYSTEM',
+      message: `La cartera pasa a la estrategia ${name}. Omega queda solo en simulación: perdió dinero en la prueba 2021–2026 con comisiones reales.`
+    }
+  ];
+  return state;
 }
 
 function createDefaultState(capitalCop = 150000, usdtCopRate = 3520) {
@@ -1879,9 +2168,11 @@ function createDefaultState(capitalCop = 150000, usdtCopRate = 3520) {
     cashUsdt: round4(initialUsdt),
     peakEquityUsdt: round4(initialUsdt),
     realizedPnlUsdt: 0,
-    treasuryEarnedUsdt: 0,
-    lastTreasuryAccrualTs: Date.now(),
     totalFeesPaidUsdt: 0,
+    trend: createTrendState(),
+    rebound: createReboundState(),
+    flash: createFlashState(),
+    pendingBuy: null, // compra enviada a Binance que todavía no se ha registrado
     archivedV4Audit: null,
     archivedV6Audit: null,
     positions: [],
@@ -1890,28 +2181,28 @@ function createDefaultState(capitalCop = 150000, usdtCopRate = 3520) {
       {
         time: new Date().toISOString(),
         level: 'SYSTEM',
-        message: `Pulso Quant Pro v7.0 Precision-90 activo (85.7%–91.7% WR · PF 6.29): Escudo 4h + Ring ≥ 70 + Cosecha 65% en 0.82R + Smart Maker 0% + Tesorería +6.5% APR.`
+        message: 'Cartera nueva en simulación con la estrategia Rebote de pánico (corto plazo).'
       }
     ],
     settings: {
       mode: 'PAPER_PRO',
+      strategyEngine: REBOUND_STRATEGY_ID,
       strategyId: 'omega_autonomous_v6',
       interval: '1h',
       feeTier: 'bnb_discount',
-      preferredQuote: 'USDC',
       autoPaperExecute: true,
       autopilotOmega: true,
-      useSmartMaker: true,
-      enableTreasuryEarn: true,
       allowShort: true,
       enablePartialTp1: true,
       enableExchangeHardStop: true,
       pilotCapitalCapCop: 150000,
       maxOrderCop: 75000,
-      pilotLiveUnlocked: false,
       riskGuards: {
         maxDailyLossPct: 3.5,
         maxDrawdownPct: 8.0,
+        flashMaxDrawdownPct: 18, // freno rápido de protección para Turbo Flash (peor caída en 90d: 5.7%)
+        trendMaxDrawdownPct: 35, // peor caída del periodo de prueba a ciegas: 28%
+        reboundMaxDrawdownPct: 50, // peor caída de la prueba 2018–2026: 41%
         maxOpenPositions: 2
       }
     }
@@ -1935,4 +2226,11 @@ function round4(v) {
 }
 function round6(v) {
   return Math.round(v * 1e6) / 1e6;
+}
+function round8(v) {
+  return Math.round(v * 1e8) / 1e8;
+}
+/** Con cifras significativas: hay monedas que valen fracciones de centavo. */
+function roundPrice(v) {
+  return Number(v.toPrecision(8));
 }

@@ -11,14 +11,14 @@ import { evaluateLegendsCouncil } from './legends.js';
 export const STRATEGIES = {
   omega_autonomous_v6: {
     id: 'omega_autonomous_v6',
-    name: 'Piloto Automático Omega v7.0 Precision-90 (85.7%–91.7% WR · PF 6.29 · Smart Maker 0% + Tesorería)',
-    shortName: 'Omega Precision-90 v7',
-    profile: 'Insignia v7.0 · 85.7%–91.7% WR · PF 6.29 · 4/4 Meses Positivos · MaxDD 2.26%',
+    name: 'Omega 1h · 12 pares (solo simulación)',
+    shortName: 'Omega 1h',
+    profile: 'Perdió dinero en 2021–2026 con comisiones reales (profit factor 0.84)',
     maxTranches: 1,
     tp1Fraction: 0.65,
     supportsShort: true,
     description:
-      'Meta-motor institucional Precision-90 100% manos libres: Escudo 4h obligatorio, Top-2 Fuerza Relativa, Ring Score >= 70 con Order-Flow CVD, cosecha 65% en 0.82R + Ratchet Progresivo (+0.20R -> +0.65R -> +1.15R) y Tesorería Flexible +6.5% APR.'
+      'Escudo 4h, los 2 pares más fuertes o más débiles, Ring Score >= 70 con Order-Flow CVD, venta del 65% en 0.82R y stop que sube con el precio.'
   },
   sniper_elite_90: {
     id: 'sniper_elite_90',

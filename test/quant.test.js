@@ -37,7 +37,7 @@ import {
   FULL_UNIVERSE,
   TIER1_RADAR_GEMS
 } from '../src/autonomous-omega.js';
-import { scanTriangularArbitrage, resolveZeroFeeSpotSymbol } from '../src/binance.js';
+import { scanTriangularArbitrage } from '../src/binance.js';
 
 function makeSyntheticCandles(count = 340, base = 100, trendPerBar = 0.04) {
   const candles = [];
@@ -233,11 +233,7 @@ test('forward-benchmark v5: simulación multi-activo, Monte Carlo 500x y Semáfo
   assert.equal(ready.passedGatesCount, 5);
 });
 
-test('omega v6 autónomo: Fuerza Relativa Transversal, Choppiness Gate, tamaño por volatilidad y pares 0% Maker', () => {
-  assert.equal(resolveZeroFeeSpotSymbol('BTCUSDT', 'USDC'), 'BTCUSDC');
-  assert.equal(resolveZeroFeeSpotSymbol('SOLUSDT', 'FDUSD'), 'SOLFDUSD');
-  assert.equal(resolveZeroFeeSpotSymbol('PAXGUSDT', 'USDC'), 'PAXGUSDT');
-
+test('omega v6 autónomo: Fuerza Relativa Transversal, Choppiness Gate y tamaño por volatilidad', () => {
   const sizing = computeVolatilityTargetedSize({ equityUsdt: 100, entryPrice: 100, stopLoss: 98, riskFraction: 0.01 });
   assert.ok(sizing.suggestedUsdt > 5 && sizing.suggestedUsdt <= 50);
 

@@ -1,6 +1,8 @@
 node_modules/
 data/secrets.json
 data/state.json
+data/*.bak
+data/*.tmp
 data/production-access.json
 data/production-url.json
 .env

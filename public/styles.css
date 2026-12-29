@@ -82,6 +82,10 @@
   box-sizing: border-box;
 }
 
+[hidden]:not([hidden="until-found"]) {
+  display: none !important;
+}
+
 body {
   margin: 0;
   font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
@@ -583,13 +587,13 @@ tbody th {
 
 .two-col {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(360px, 100%), 1fr));
   gap: 1rem;
 }
 
 .two-col-tight {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 0.7rem;
 }
 
@@ -653,6 +657,7 @@ tbody th {
 }
 
 .fieldset-box {
+  min-inline-size: 0;
   border: 1px solid var(--border);
   border-radius: 10px;
   padding: 0.75rem 0.85rem;
@@ -691,7 +696,7 @@ select:user-invalid {
   --label-3: "Win Rate";
   --label-4: "Profit Factor";
   --label-5: "Neto Total COP";
-  --label-6: "Prueba Ciega OOS (40%)";
+  --label-6: "Último 40% del periodo";
   --label-7: "Max Drawdown";
   --label-8: "Meses Completos";
 }
@@ -887,6 +892,45 @@ progress::-moz-progress-bar {
   }
   from { translate: -100%; }
   to { translate: 100cqi; }
+}
+
+.trend-table {
+  --label-2: "Esta regla, al año";
+  --label-3: "Su peor caída";
+  --label-4: "Comprar BTC y esperar, al año";
+  --label-5: "Su peor caída";
+}
+
+.rebound-table {
+  --label-2: "$44 terminaron en";
+  --label-3: "Con 5 min de retraso y más costo";
+  --label-4: "Ventas con ganancia";
+  --label-5: "Peor caída";
+}
+
+.flash-gears-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
+  gap: 0.8rem;
+}
+
+.flash-gears-grid h3 {
+  margin: 0;
+  font-size: 0.9rem;
+}
+
+.flash-table {
+  --label-2: "Operaciones";
+  --label-3: "Aciertos (Prueba Ciega)";
+  --label-4: "Profit Factor (Ciega)";
+  --label-5: "Ganancia Neta COP";
+  --label-6: "Peor caída";
+}
+
+.flash-table tbody th,
+.rebound-table tbody th,
+.trend-table tbody th {
+  white-space: normal;
 }
 
 .gates-table {

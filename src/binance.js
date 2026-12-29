@@ -17,6 +17,7 @@ export const BINANCE_FAPI_LIVE_URL = 'https://fapi.binance.com';
 export const BINANCE_FAPI_TESTNET_URL = 'https://testnet.binancefuture.com';
 
 const REQUEST_TIMEOUT_MS = 8500;
+const PARALLEL_REQUESTS = 30;
 const cache = new Map();
 
 function getCached(key, ttlMs) {
@@ -103,6 +104,46 @@ export async function fetchKlines(symbol, interval = '15m', limit = 320) {
   const raw = await fetchJson(url);
   const candles = raw.map(parseBinanceKlineRow);
   return setCached(cacheKey, candles);
+}
+
+/**
+ * Velas recientes de varios pares, sin caché para que venga la recién cerrada. Los pares que fallen dos veces no
+ * aparecen; si Binance pide bajar el ritmo, lanza el error en vez de seguir insistiendo.
+ */
+export async function fetchRecentCandles(symbols, { interval = '5m', limit = 60 } = {}) {
+  const bySymbol = {};
+  const load = async (symbol) => {
+    try {
+      const raw = await fetchJson(`${BINANCE_LIVE_URL}/api/v3/klines?symbol=${encodeURIComponent(symbol)}&interval=${interval}&limit=${limit}`);
+      bySymbol[symbol] = raw.map(parseBinanceKlineRow);
+    } catch (err) {
+      if (err.status === 429 || err.status === 418) throw err;
+    }
+  };
+  const loadAll = async (list) => {
+    for (let i = 0; i < list.length; i += PARALLEL_REQUESTS) await Promise.all(list.slice(i, i + PARALLEL_REQUESTS).map(load));
+  };
+  await loadAll(symbols);
+  await loadAll(symbols.filter((symbol) => !bySymbol[symbol]));
+  return bySymbol;
+}
+
+/** USDT negociados en los 30 días anteriores a `until` por los pares más activos, sin los que llevaban menos de 30 días. */
+export async function fetchVolumes30d(until) {
+  const tickers = await fetchJson(`${BINANCE_LIVE_URL}/api/v3/ticker/24hr?type=MINI`);
+  const symbols = tickers
+    .filter((t) => t.symbol.endsWith('USDT'))
+    .sort((a, b) => b.quoteVolume - a.quoteVolume)
+    .slice(0, 300)
+    .map((t) => t.symbol);
+  const candles = await fetchRecentCandles(symbols, { interval: '1d', limit: 62 });
+  if (Object.keys(candles).length < symbols.length) throw new Error('Binance no devolvió el volumen de todas las monedas.');
+  const volumes = {};
+  for (const symbol of symbols) {
+    const days = candles[symbol].filter((day) => day.openTime >= until - 30 * 86_400_000 && day.openTime < until);
+    if (days.length === 30) volumes[symbol] = days.reduce((sum, day) => sum + day.quoteVolume, 0);
+  }
+  return volumes;
 }
 
 /**
@@ -564,6 +605,9 @@ async function signedRequest({ baseUrl, method = 'GET', path, params = {}, apiKe
     if (err?.body?.code === -1021 || String(err?.message || '').includes('recvWindow')) {
       return attempt(true);
     }
+    if (err?.body?.code === -2015) {
+      err.message = 'Binance rechazó tu llave. Si cambió la IP de tu internet, agrégala a la lista blanca de la llave; si no, revisa que siga activa y con permiso de Spot.';
+    }
     throw err;
   }
 }
@@ -584,6 +628,7 @@ export async function verifyBinanceCredentials({ apiKey, apiSecret, useTestnet =
     }).catch(() => null);
   }
   const apiKeyCanWithdraw = restrictions ? Boolean(restrictions.enableWithdrawals) : false;
+  const withdrawCheckOk = useTestnet || Boolean(restrictions);
   const ipRestricted = restrictions ? Boolean(restrictions.ipRestrict) : false;
 
   if (marketType === 'FUTURES') {
@@ -609,6 +654,7 @@ export async function verifyBinanceCredentials({ apiKey, apiSecret, useTestnet =
       timeOffsetMs,
       canTrade: Boolean(acc.canTrade) && futEnabledOnKey,
       canWithdraw: apiKeyCanWithdraw,
+      withdrawCheckOk,
       ipRestricted,
       usdtFree: round4(usdtFree),
       bnbFree: round4(bnbFree),
@@ -632,7 +678,6 @@ export async function verifyBinanceCredentials({ apiKey, apiSecret, useTestnet =
   const usdcFree = balances.find((b) => b.asset === 'USDC')?.free || 0;
   const fdusdFree = balances.find((b) => b.asset === 'FDUSD')?.free || 0;
   const bnbFree = balances.find((b) => b.asset === 'BNB')?.free || 0;
-  const preferredZeroFeeQuote = fdusdFree >= 11 ? 'FDUSD' : usdcFree >= 11 ? 'USDC' : 'USDT';
   const spotEnabledOnKey = restrictions ? Boolean(restrictions.enableSpotAndMarginTrading) : true;
 
   // Estimar valor USD de criptoactivos no-stable ya existentes en Spot (BTC, ETH, etc.)
@@ -657,16 +702,17 @@ export async function verifyBinanceCredentials({ apiKey, apiSecret, useTestnet =
     environment: useTestnet ? 'BINANCE_SPOT_TESTNET' : 'BINANCE_SPOT_LIVE',
     marketType: 'SPOT',
     useTestnet,
+    accountId: account.uid,
     timeOffsetMs,
     canTrade: Boolean(account.canTrade) && spotEnabledOnKey,
     canWithdraw: apiKeyCanWithdraw,
+    withdrawCheckOk,
     ipRestricted,
     usdtFree: round4(usdtFree),
     usdcFree: round4(usdcFree),
     fdusdFree: round4(fdusdFree),
     existingCryptoUsdt: round2(existingCryptoUsdt),
     nonStableHoldings: nonStableHoldings.filter((h) => (h.estimatedUsdt || 0) >= 0.5),
-    preferredZeroFeeQuote,
     bnbFree: round4(bnbFree),
     hasBnbFeeDiscount: bnbFree >= 0.002,
     balances
@@ -692,6 +738,7 @@ export async function fetchSymbolFilters(symbol, useTestnet = true) {
     symbol,
     baseAsset: sym.baseAsset || symbol.replace(/USDT$/, ''),
     quoteAsset: sym.quoteAsset || 'USDT',
+    orderTypes: sym.orderTypes || [],
     stepSize: Number(lot.stepSize) || 0.00001,
     minQty: Number(lot.minQty) || 0.00001,
     tickSize: Number(priceF.tickSize) || 0.01,
@@ -728,30 +775,15 @@ export async function fetchFuturesSymbolFilters(symbol, useTestnet = true) {
   return found;
 }
 
-export async function cancelOpenSymbolOrders({ apiKey, apiSecret, useTestnet = true, marketType = 'SPOT', symbol }) {
-  try {
-    if (marketType === 'FUTURES') {
-      return await signedRequest({
-        baseUrl: getFuturesBaseUrl(useTestnet),
-        method: 'DELETE',
-        path: '/fapi/v1/allOpenOrders',
-        params: { symbol },
-        apiKey,
-        apiSecret
-      });
-    }
-    return await signedRequest({
-      baseUrl: getBaseUrl(useTestnet),
-      method: 'DELETE',
-      path: '/api/v3/openOrders',
-      params: { symbol },
-      apiKey,
-      apiSecret
-    });
-  } catch {
-    // Si no había órdenes abiertas (ej. código -2011 en Spot), continuar sin error
-    return { skipped: true };
-  }
+async function cancelOpenFuturesOrders({ apiKey, apiSecret, useTestnet = true, symbol }) {
+  return signedRequest({
+    baseUrl: getFuturesBaseUrl(useTestnet),
+    method: 'DELETE',
+    path: '/fapi/v1/allOpenOrders',
+    params: { symbol },
+    apiKey,
+    apiSecret
+  });
 }
 
 /**
@@ -766,7 +798,10 @@ export async function placeExchangeProtectiveStop({
   symbol,
   positionSide = 'LONG',
   quantity,
-  stopPrice
+  stopPrice,
+  testOnly = false,
+  clientOrderId = newClientOrderId(),
+  confirmDelaysMs = CONFIRM_DELAYS_MS
 }) {
   if (!stopPrice || stopPrice <= 0) return { placed: false, reason: 'Sin stopPrice' };
 
@@ -779,7 +814,7 @@ export async function placeExchangeProtectiveStop({
     });
     if (!normStop.valid) return { placed: false, reason: 'stopPrice inválido' };
 
-    await cancelOpenSymbolOrders({ apiKey, apiSecret, useTestnet, marketType: 'FUTURES', symbol });
+    await cancelOpenFuturesOrders({ apiKey, apiSecret, useTestnet, symbol });
     const closeSide = positionSide === 'LONG' ? 'SELL' : 'BUY';
     const res = await signedRequest({
       baseUrl: getFuturesBaseUrl(useTestnet),
@@ -799,55 +834,201 @@ export async function placeExchangeProtectiveStop({
     return { placed: true, stopOrderId: res.orderId, stopPrice: normStop.price };
   }
 
-  // En Spot solo se protegen posiciones LONG mediante STOP_LOSS_LIMIT
+  // En Spot solo se protegen posiciones LONG
   if (positionSide !== 'LONG') return { placed: false, reason: 'Spot solo admite SL para LONG' };
   const filters = await fetchSymbolFilters(symbol, useTestnet);
-  const qtyCheck = normalizeOrderQuantity({
-    rawQty: quantity,
-    price: stopPrice,
-    stepSize: filters.stepSize,
-    minQty: filters.minQty,
-    minNotional: filters.minNotional
-  });
+  const normalize = (qty) =>
+    normalizeOrderQuantity({
+      rawQty: qty,
+      price: stopPrice,
+      stepSize: filters.stepSize,
+      minQty: filters.minQty,
+      minNotional: filters.minNotional
+    });
+  const qtyCheck = normalize(quantity);
   if (!qtyCheck.valid) return { placed: false, reason: qtyCheck.reason };
 
   const normStop = normalizeOrderPrice({ rawPrice: stopPrice, tickSize: filters.tickSize, roundDirection: 'down' });
-  const normLimit = normalizeOrderPrice({
-    rawPrice: stopPrice * 0.995,
-    tickSize: filters.tickSize,
-    roundDirection: 'down'
-  });
-  await cancelOpenSymbolOrders({ apiKey, apiSecret, useTestnet, marketType: 'SPOT', symbol });
-  const res = await signedRequest({
-    baseUrl: getBaseUrl(useTestnet),
-    method: 'POST',
-    path: '/api/v3/order',
-    params: {
-      symbol,
-      side: 'SELL',
-      type: 'STOP_LOSS_LIMIT',
-      timeInForce: 'GTC',
-      quantity: qtyCheck.quantityStr,
-      stopPrice: normStop.priceStr,
-      price: normLimit.priceStr
-    },
-    apiKey,
-    apiSecret
-  });
-  return { placed: true, stopOrderId: res.orderId, stopPrice: normStop.price };
+  const params = { symbol, side: 'SELL', quantity: qtyCheck.quantityStr, stopPrice: normStop.priceStr };
+  if (filters.orderTypes.includes('STOP_LOSS')) {
+    // Se ejecuta a mercado: en una caída brusca un stop con precio límite podría quedarse sin vender
+    params.type = 'STOP_LOSS';
+  } else {
+    params.type = 'STOP_LOSS_LIMIT';
+    params.timeInForce = 'GTC';
+    params.price = normalizeOrderPrice({ rawPrice: stopPrice * 0.995, tickSize: filters.tickSize, roundDirection: 'down' }).priceStr;
+  }
+
+  if (testOnly) {
+    await signedRequest({ baseUrl: getBaseUrl(useTestnet), method: 'POST', path: '/api/v3/order/test', params, apiKey, apiSecret });
+    return { placed: false };
+  }
+
+  const send = () => postSpotOrder({ apiKey, apiSecret, useTestnet, symbol, params, clientOrderId, confirmDelaysMs });
+  let order;
+  try {
+    order = await send();
+  } catch (err) {
+    if (err.body?.code !== -2010) throw err;
+    // Puede quedar menos de lo anotado: la persona vendió una parte o la comisión se cobró en la misma moneda
+    const { free, total } = await fetchSpotBalance({
+      apiKey,
+      apiSecret,
+      useTestnet,
+      asset: filters.baseAsset,
+      isEnough: covers(qtyCheck.quantity),
+      confirmDelaysMs
+    });
+    if (free >= qtyCheck.quantity) throw err;
+    if (!normalize(total).valid) throw soldOutside(filters.baseAsset);
+    const rest = normalize(free);
+    if (!rest.valid) throw err;
+    params.quantity = rest.quantityStr;
+    order = await send();
+  }
+  return { placed: true, stopOrderId: order.orderId, stopPrice: normStop.price };
 }
 
-const ZERO_MAKER_QUOTE_PAIRS = {
-  USDC: new Set(['BTCUSDC', 'ETHUSDC', 'SOLUSDC', 'BNBUSDC', 'XRPUSDC', 'DOGEUSDC', 'AVAXUSDC']),
-  FDUSD: new Set(['BTCFDUSD', 'ETHFDUSD', 'SOLFDUSD', 'BNBFDUSD', 'XRPFDUSD', 'DOGEFDUSD'])
-};
+// Suman más que recvWindow (10 s): pasado ese tiempo Binance ya no puede aceptar la orden original
+const CONFIRM_DELAYS_MS = [1000, 3000, 7000];
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const SPOT_FEE_RATE = 0.001;
+const BNB_FEE_RATE = 0.00075;
+const CLIENT_ID_PREFIX = 'pulso-';
 
-export function resolveZeroFeeSpotSymbol(symbol, preferredQuote = 'USDT') {
-  if (!preferredQuote || preferredQuote === 'USDT' || !symbol.endsWith('USDT')) return symbol;
-  const base = symbol.slice(0, -4);
-  const candidate = `${base}${preferredQuote}`;
-  if (ZERO_MAKER_QUOTE_PAIRS[preferredQuote]?.has(candidate)) return candidate;
-  return symbol;
+/** Id propio de cada orden: permite preguntarle a Binance por ella aunque nunca llegara la respuesta. */
+export function newClientOrderId() {
+  return `${CLIENT_ID_PREFIX}${crypto.randomUUID().slice(0, 23)}`;
+}
+
+const orderRef = (id) => (String(id).startsWith(CLIENT_ID_PREFIX) ? { origClientOrderId: id } : { orderId: id });
+
+/** Pasa la respuesta de Binance a lo que de verdad entró y salió de la cuenta, con la comisión cobrada. */
+function summarizeSpotFill(order, filters) {
+  const executedQty = Number(order.executedQty) || 0;
+  const quoteQty = Number(order.cummulativeQuoteQty) || 0;
+  const avgFillPrice = executedQty > 0 ? quoteQty / executedQty : 0;
+  let baseFee = 0;
+  let quoteFee = 0;
+  let bnbFeeUsdt = 0;
+  for (const fill of order.fills || []) {
+    const fee = Number(fill.commission) || 0;
+    if (fill.commissionAsset === filters.baseAsset) baseFee += fee;
+    else if (fill.commissionAsset === filters.quoteAsset) quoteFee += fee;
+    else bnbFeeUsdt += Number(fill.price) * Number(fill.qty) * BNB_FEE_RATE;
+  }
+  const commissionUsdt = baseFee * avgFillPrice + quoteFee + bnbFeeUsdt;
+  return {
+    orderId: order.orderId,
+    status: order.status,
+    side: order.side,
+    executedQty,
+    netQty: order.side === 'BUY' ? round8(executedQty - baseFee) : executedQty,
+    avgFillPrice,
+    quoteQty,
+    commissionUsdt,
+    costUsdt: round8(quoteQty + bnbFeeUsdt),
+    netQuoteQty: round8(quoteQty - commissionUsdt)
+  };
+}
+
+/** Orden tal como la tiene Binance, con sus comisiones (GET /order no las trae: salen de myTrades). */
+async function loadSpotOrder({ apiKey, apiSecret, useTestnet = true, symbol, orderId }) {
+  const auth = { baseUrl: getBaseUrl(useTestnet), apiKey, apiSecret };
+  const order = await signedRequest({ ...auth, path: '/api/v3/order', params: { symbol, ...orderRef(orderId) } });
+  if (Number(order.executedQty) > 0) {
+    order.fills = await signedRequest({ ...auth, path: '/api/v3/myTrades', params: { symbol, orderId: order.orderId } });
+  }
+  return order;
+}
+
+/** Estado y ejecución real de una orden (id de Binance o del bot), o null si Binance nunca la recibió. */
+export async function fetchSpotOrder(query) {
+  try {
+    return summarizeSpotFill(await loadSpotOrder(query), await fetchSymbolFilters(query.symbol, query.useTestnet));
+  } catch (err) {
+    if ([-2013, -2026].includes(err?.body?.code)) return null;
+    throw err;
+  }
+}
+
+/** Cancela SOLO esa orden. Si ya no estaba abierta devuelve cómo terminó (pudo haberse ejecutado). */
+export async function cancelSpotOrder({ apiKey, apiSecret, useTestnet, symbol, orderId }) {
+  try {
+    const order = await signedRequest({
+      baseUrl: getBaseUrl(useTestnet),
+      method: 'DELETE',
+      path: '/api/v3/order',
+      params: { symbol, ...orderRef(orderId) },
+      apiKey,
+      apiSecret
+    });
+    return { status: order.status, executedQty: Number(order.executedQty) || 0 };
+  } catch (err) {
+    if (err?.body?.code !== -2011) throw err;
+    return (await fetchSpotOrder({ apiKey, apiSecret, useTestnet, symbol, orderId })) || { status: 'NOT_FOUND', executedQty: 0 };
+  }
+}
+
+/**
+ * Saldo Spot de una moneda: libre y total (con lo bloqueado en órdenes). Binance puede tardar en actualizarlo:
+ * si no alcanza lo vuelve a leer antes de darlo por cierto.
+ */
+export async function fetchSpotBalance({
+  apiKey,
+  apiSecret,
+  useTestnet = true,
+  asset,
+  isEnough = () => true,
+  confirmDelaysMs = CONFIRM_DELAYS_MS
+}) {
+  for (const delay of [...confirmDelaysMs, null]) {
+    const account = await signedRequest({ baseUrl: getBaseUrl(useTestnet), path: '/api/v3/account', apiKey, apiSecret });
+    const row = account.balances?.find((b) => b.asset === asset);
+    const free = Number(row?.free) || 0;
+    const balance = { free, total: round8(free + (Number(row?.locked) || 0)) };
+    if (delay === null || isEnough(balance)) return balance;
+    await wait(delay);
+  }
+}
+
+/** Cubre la orden salvo la comisión, que pudo cobrarse en la misma moneda. */
+const covers = (quantity) => ({ free }) => free >= quantity * 0.99;
+const soldOutside = (asset) =>
+  Object.assign(new Error(`En tu cuenta Spot ya no queda ${asset} para vender: lo vendiste o lo moviste por fuera del bot.`), { nothingToSell: true });
+
+/** Envía una orden una sola vez. Ante timeout, red o 5xx pregunta a Binance qué pasó; jamás la reenvía. */
+async function postSpotOrder({ apiKey, apiSecret, useTestnet, symbol, params, clientOrderId, confirmDelaysMs }) {
+  try {
+    return await signedRequest({
+      baseUrl: getBaseUrl(useTestnet),
+      method: 'POST',
+      path: '/api/v3/order',
+      params: { ...params, newClientOrderId: clientOrderId },
+      apiKey,
+      apiSecret
+    });
+  } catch (err) {
+    const rejected = err?.status && err.status < 500 && ![-1006, -1007].includes(err.body?.code);
+    if (rejected) throw err;
+  }
+
+  let lastError = null;
+  for (const delay of confirmDelaysMs) {
+    await wait(delay);
+    try {
+      return await loadSpotOrder({ apiKey, apiSecret, useTestnet, symbol, orderId: clientOrderId });
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  if (lastError?.body?.code === -2013) {
+    throw new Error('Se perdió la conexión al enviar la orden y Binance no la recibió: no se ejecutó.');
+  }
+  throw Object.assign(
+    new Error('Se perdió la conexión al enviar la orden y no se pudo confirmar si se ejecutó: revísalo en Binance.'),
+    { unknownStatus: true }
+  );
 }
 
 export async function submitSpotOrder({
@@ -858,37 +1039,37 @@ export async function submitSpotOrder({
   side,
   rawQty,
   referencePrice,
+  stopPrice = null,
   testOnly = false,
-  useSmartMaker = true,
-  preferredQuote = 'USDT'
+  cancelOrderId = null,
+  clientOrderId = newClientOrderId(),
+  confirmDelaysMs = CONFIRM_DELAYS_MS
 }) {
   const cleanSide = side.toUpperCase();
-  const execSymbol = !useTestnet ? resolveZeroFeeSpotSymbol(symbol, preferredQuote) : symbol;
-  const filters = await fetchSymbolFilters(execSymbol, useTestnet);
-
-  // Si vamos a VENDER en Spot real, cancelar primero cualquier orden STOP_LOSS_LIMIT abierta que bloquee el saldo libre
-  if (!testOnly && cleanSide === 'SELL') {
-    await cancelOpenSymbolOrders({ apiKey, apiSecret, useTestnet, marketType: 'SPOT', symbol: execSymbol });
+  const filters = await fetchSymbolFilters(symbol, useTestnet);
+  const normalize = (qty, price = referencePrice) =>
+    normalizeOrderQuantity({
+      rawQty: qty,
+      price,
+      stepSize: filters.stepSize,
+      minQty: filters.minQty,
+      minNotional: filters.minNotional
+    });
+  let check = normalize(rawQty);
+  if (!check.valid) throw Object.assign(new Error(`Validación de orden Spot rechazada: ${check.reason}`), { tooSmall: true });
+  // Una compra con stop: lo que quede tras la comisión tiene que alcanzar para dejarlo en Binance
+  if (stopPrice && !normalize(check.quantity * (1 - SPOT_FEE_RATE), stopPrice).valid) {
+    throw new Error('con ese monto su stop quedaría bajo el mínimo de Binance');
   }
 
-  const check = normalizeOrderQuantity({
-    rawQty,
-    price: referencePrice,
-    stepSize: filters.stepSize,
-    minQty: filters.minQty,
-    minNotional: filters.minNotional
-  });
-  if (!check.valid) throw new Error(`Validación de orden Spot rechazada: ${check.reason}`);
-
-  const baseUrl = getBaseUrl(useTestnet);
-  const marketParams = { symbol: execSymbol, side: cleanSide, type: 'MARKET', quantity: check.quantityStr };
-
-  await signedRequest({ baseUrl, method: 'POST', path: '/api/v3/order/test', params: marketParams, apiKey, apiSecret });
+  // Siempre a mercado: en pares USDT la comisión maker y taker es la misma y una orden límite puede llenarse a medias
+  const params = { symbol, side: cleanSide, type: 'MARKET', quantity: check.quantityStr };
+  await signedRequest({ baseUrl: getBaseUrl(useTestnet), method: 'POST', path: '/api/v3/order/test', params, apiKey, apiSecret });
   if (testOnly) {
     return {
       testedOnly: true,
-      symbol: execSymbol,
-      side: marketParams.side,
+      symbol,
+      side: cleanSide,
       quantity: check.quantity,
       quantityStr: check.quantityStr,
       notionalUsdt: check.notionalUsdt,
@@ -896,109 +1077,39 @@ export async function submitSpotOrder({
     };
   }
 
-  let result = null;
-  let usedMaker = false;
+  // El stop del bot bloquea el saldo que se va a vender. Si ya se ejecutó, no hay nada más que vender
+  if (cancelOrderId) {
+    const stop = await cancelSpotOrder({ apiKey, apiSecret, useTestnet, symbol, orderId: cancelOrderId });
+    if (stop.executedQty > 0) {
+      throw Object.assign(new Error('El stop de protección ya vendió esta posición en Binance.'), { stopExecuted: true });
+    }
+  }
 
-  // Intento 1: Smart Limit Maker (Post-Only LIMIT_MAKER -> 0.00% Maker Fee en pares promo USDC/FDUSD y cero cruce de spread)
-  if (useSmartMaker) {
-    try {
-      const books = await fetchBookTickers([execSymbol]).catch(() => ({}));
-      const book = books[execSymbol];
-      const rawMakerPrice =
-        cleanSide === 'BUY'
-          ? book?.bidPrice || referencePrice * 0.9999
-          : book?.askPrice || referencePrice * 1.0001;
-      const normP = normalizeOrderPrice({
-        rawPrice: rawMakerPrice,
-        tickSize: filters.tickSize,
-        roundDirection: cleanSide === 'BUY' ? 'down' : 'up'
-      });
-
-      if (normP.valid) {
-        const makerOrder = await signedRequest({
-          baseUrl,
-          method: 'POST',
-          path: '/api/v3/order',
-          params: {
-            symbol: execSymbol,
-            side: cleanSide,
-            type: 'LIMIT_MAKER',
-            quantity: check.quantityStr,
-            price: normP.priceStr
-          },
-          apiKey,
-          apiSecret
-        });
-
-        if (makerOrder.status === 'FILLED') {
-          result = makerOrder;
-          usedMaker = true;
-        } else if (makerOrder.orderId) {
-          await new Promise((r) => setTimeout(r, 1600));
-          const statusCheck = await signedRequest({
-            baseUrl,
-            method: 'GET',
-            path: '/api/v3/order',
-            params: { symbol: execSymbol, orderId: makerOrder.orderId },
-            apiKey,
-            apiSecret
-          });
-          if (statusCheck.status === 'FILLED') {
-            result = statusCheck;
-            usedMaker = true;
-          } else {
-            await signedRequest({
-              baseUrl,
-              method: 'DELETE',
-              path: '/api/v3/order',
-              params: { symbol: execSymbol, orderId: makerOrder.orderId },
-              apiKey,
-              apiSecret
-            }).catch(() => {});
-          }
-        }
+  let balanceExhausted = false;
+  if (cleanSide === 'SELL') {
+    const { free, total } = await fetchSpotBalance({
+      apiKey,
+      apiSecret,
+      useTestnet,
+      asset: filters.baseAsset,
+      isEnough: covers(check.quantity),
+      confirmDelaysMs
+    });
+    if (free < check.quantity) {
+      const owned = normalize(Math.min(total, check.quantity));
+      if (!owned.valid) throw soldOutside(filters.baseAsset);
+      if (free < owned.quantity) {
+        throw new Error(`Otra orden tuya en Binance tiene bloqueado el ${filters.baseAsset}: cancélala para que el bot pueda vender.`);
       }
-    } catch {
-      // Fallback transparente a MARKET si LIMIT_MAKER cruza el libro en milisegundos
-      result = null;
+      balanceExhausted = true;
+      check = owned;
+      params.quantity = check.quantityStr;
     }
   }
 
-  // Fallback inmediato garantizado si LIMIT_MAKER no se llenó al instante
-  if (!result) {
-    result = await signedRequest({ baseUrl, method: 'POST', path: '/api/v3/order', params: marketParams, apiKey, apiSecret });
-  }
-  const executedQty = Number(result.executedQty || check.quantity);
-  const quoteQty = Number(result.cummulativeQuoteQty || check.notionalUsdt);
-  const avgFillPrice = executedQty > 0 && quoteQty > 0 ? quoteQty / executedQty : referencePrice;
-
-  // Descontar comisión cobrada en moneda base (cuando el usuario no paga fees con BNB) para evitar Error -2010 al vender
-  let baseAssetCommission = 0;
-  for (const fill of result.fills || []) {
-    if (fill.commissionAsset === filters.baseAsset) {
-      baseAssetCommission += Number(fill.commission) || 0;
-    }
-  }
-  const rawNetBaseQty = cleanSide === 'BUY' ? Math.max(0, executedQty - baseAssetCommission) : executedQty;
-  const netNormalized = normalizeOrderQuantity({
-    rawQty: rawNetBaseQty,
-    price: avgFillPrice,
-    stepSize: filters.stepSize,
-    minQty: filters.minQty,
-    minNotional: 0
-  });
-
-  return {
-    testedOnly: false,
-    executedSymbol: execSymbol,
-    executionStyle: usedMaker ? 'LIMIT_MAKER_0_SLIP' : 'MARKET_FALLBACK',
-    orderId: result.orderId,
-    status: result.status,
-    executedQty,
-    netSellableQty: netNormalized.valid ? netNormalized.quantity : executedQty,
-    avgFillPrice,
-    cummulativeQuoteQty: quoteQty
-  };
+  const order = await postSpotOrder({ apiKey, apiSecret, useTestnet, symbol, params, clientOrderId, confirmDelaysMs });
+  if (!(Number(order.executedQty) > 0)) throw new Error(`Binance no ejecutó la orden (${order.status}).`);
+  return { ...summarizeSpotFill(order, filters), balanceExhausted };
 }
 
 /**
@@ -1029,7 +1140,7 @@ export async function submitFuturesOrder({
   const baseUrl = getFuturesBaseUrl(useTestnet);
 
   if (reduceOnly) {
-    await cancelOpenSymbolOrders({ apiKey, apiSecret, useTestnet, marketType: 'FUTURES', symbol });
+    await cancelOpenFuturesOrders({ apiKey, apiSecret, useTestnet, symbol });
   } else {
     // Asegurar modo ISOLATED para que ninguna posición comprometa jamás el resto de la cuenta
     await signedRequest({
@@ -1113,12 +1224,14 @@ export async function runBinancePreflightCheck({
       : `Conectado a ${cred.environment}, pero falta habilitar «Enable Spot & Margin Trading» o «Futures» en tu API Key.`
   });
 
-  const safeNoWithdraw = useTestnet ? true : !cred.canWithdraw;
+  const safeNoWithdraw = useTestnet || (cred.withdrawCheckOk && !cred.canWithdraw);
   checks.push({
     id: 'no_withdraw_shield',
     name: '3. Escudo Anti-Robo (Permiso de Retiros DESACTIVADO + IP)',
     passed: safeNoWithdraw,
-    detail: !cred.canWithdraw
+    detail: !cred.withdrawCheckOk
+      ? 'No se pudo comprobar si la llave permite retiros. Por seguridad no se habilita dinero real: reintenta en un minuto.'
+      : !cred.canWithdraw
       ? `Seguro: la API Key NO permite retirar fondos${cred.ipRestricted ? ' y está blindada por lista blanca de IP.' : '.'}`
       : useTestnet
         ? 'Entorno Testnet de prueba.'
@@ -1126,25 +1239,19 @@ export async function runBinancePreflightCheck({
   });
 
   const minRecommendedUsdt = marketType === 'FUTURES' ? 20 : 11;
-  const bestStableFree =
-    marketType === 'SPOT'
-      ? Math.max(Number(cred.usdtFree || 0), Number(cred.usdcFree || 0), Number(cred.fdusdFree || 0))
-      : Number(cred.usdtFree || 0);
-  const stableAssetName =
-    marketType === 'SPOT' && cred.preferredZeroFeeQuote && cred.preferredZeroFeeQuote !== 'USDT'
-      ? cred.preferredZeroFeeQuote
-      : 'USDT';
-  const effectiveDeployableUsdt = round2(Math.min(bestStableFree, pilotUsdt));
+  const usdtFree = Number(cred.usdtFree || 0);
+  const otherStables = round2(Number(cred.usdcFree || 0) + Number(cred.fdusdFree || 0));
+  const effectiveDeployableUsdt = round2(Math.min(usdtFree, pilotUsdt));
   const holdingsHint =
-    bestStableFree < minRecommendedUsdt && (cred.existingCryptoUsdt || 0) > 5
-      ? ` (Detectamos $${cred.existingCryptoUsdt} USD ≈ $${Math.round(cred.existingCryptoUsdt * rate).toLocaleString('es-CO')} COP en cripto Spot: ${(cred.nonStableHoldings || []).map((h) => `${h.free} ${h.asset} ≈ $${h.estimatedUsdt}`).join(' + ')}; convierte ~$${Math.min(45, Math.round(pilotUsdt))} a USDC/USDT para operar).`
+    usdtFree < minRecommendedUsdt && (cred.existingCryptoUsdt || 0) + otherStables > 5
+      ? ` (Detectamos $${otherStables} en USDC/FDUSD y $${cred.existingCryptoUsdt || 0} USD ≈ $${Math.round((cred.existingCryptoUsdt || 0) * rate).toLocaleString('es-CO')} COP en cripto Spot: ${(cred.nonStableHoldings || []).map((h) => `${h.free} ${h.asset} ≈ $${h.estimatedUsdt}`).join(' + ')}; convierte ~$${Math.min(45, Math.round(pilotUsdt))} a USDT para operar).`
       : '';
 
   checks.push({
     id: 'usdt_balance',
-    name: '4. Saldo Libre en Stablecoin (USDT / USDC / FDUSD) y Tope Piloto',
-    passed: bestStableFree >= minRecommendedUsdt,
-    detail: `Liquidez libre para operar: $${round2(bestStableFree)} ${stableAssetName} (≈ $${Math.round(bestStableFree * rate).toLocaleString('es-CO')} COP) · Tope Piloto: $${pilotUsdt} USDT · Operará máx: $${effectiveDeployableUsdt} ${stableAssetName}.${holdingsHint}`
+    name: '4. Saldo Libre en USDT y Tope Piloto',
+    passed: usdtFree >= minRecommendedUsdt,
+    detail: `Liquidez libre para operar: $${round2(usdtFree)} USDT (≈ $${Math.round(usdtFree * rate).toLocaleString('es-CO')} COP) · Tope Piloto: $${pilotUsdt} USDT · Operará máx: $${effectiveDeployableUsdt} USDT.${holdingsHint}`
   });
 
   checks.push({
@@ -1213,7 +1320,7 @@ export async function runBinancePreflightCheck({
     marketType,
     useTestnet,
     allCriticalPassed,
-    usdtFree: bestStableFree,
+    usdtFree,
     bnbFree: cred.bnbFree,
     existingCryptoUsdt: cred.existingCryptoUsdt || 0,
     nonStableHoldings: cred.nonStableHoldings || [],
@@ -1241,4 +1348,7 @@ function round2(v) {
 }
 function round4(v) {
   return Math.round(v * 10000) / 10000;
+}
+function round8(v) {
+  return Math.round(v * 1e8) / 1e8;
 }

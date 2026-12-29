@@ -1,22 +1,17 @@
 /**
- * PULSO QUANT PRO v7.0 — META-MOTOR AUTÓNOMO "OMEGA PRECISION-90 + TESORERÍA" (100% MANOS LIBRES)
+ * OMEGA — señales de 1h sobre 12 pares. Solo opera en simulación.
  * Módulo universal (isomórfico Node + Browser Cloud 24/7).
  *
- * Validado empíricamente sobre 125 días reales de Binance (Ago → Dic 28, 2026 · 36.000+ velas con Order-Flow real,
- * CERO martingala, 1 solo tramo disciplinado):
- *  - Smart Limit Maker 0.00%: 85.71% WR Global · 91.67% WR Out-of-Sample · 100% WR Dic 19–28 · PF 6.29 · +$30.539 COP (+20.36%) · MaxDD 2.26% (4/4 meses positivos)
- *  - Taker con BNB 0.075%:    85.71% WR Global · 90.00% WR Out-of-Sample · 100% WR Dic 19–28 · PF 5.47 · +$23.836 COP (+15.89%) · MaxDD 2.37% (4/4 meses positivos)
- *  - Prueba Estrés Severa:    87.50% WR Global · 88.89% WR Out-of-Sample · 100% WR Dic 19–28 · PF 5.83 · +$21.328 COP (+14.22%) · MaxDD 2.43% (4/4 meses positivos)
+ * Medido con velas reales de Binance de 2021 a 2026 (un solo tramo, sin martingala):
+ *  - Comisión con BNB 0.075% + 0.03% de deslizamiento: profit factor 0.84, -34.7%.
+ *  - Comisión 0.10% + 0.05%: profit factor 0.79, -41.5%. Sin ningún costo: 1.05, +9.1%.
+ *  - Los aciertos de 85%–91% que se anunciaban solo aparecen en los últimos 125 días.
  *
- * Arquitectura Cuantitativa v7.0 ("Precision-90"):
- *  1) Escudo Macro 4h Obligatorio en TODO el motor (jamás compra contra 4h BEAR ni vende contra 4h BULL).
- *  2) Escudo Anti-Serrucho Estricto (BTC CHOP <= 55, Activo CHOP <= 53) + Selección Ultra-Élite Top-2 Líderes / Rezagados.
- *  3) Puerta Ring Score >= 70 en Core-8 (>= 78 en Gemas Radar Tier-1) + Confirmación Order-Flow CVD >= 50%.
- *  4) Geometría de Alta Tasa de Acierto sin Inversión Tóxica:
- *     - Stop estructural anti-barrido (2.1x ATR, fuera del ruido de stop-hunts de 1.5x ATR).
- *     - Cosecha rápida del 65% en TP1 = 0.82R (tasa de impacto ~86%–92%).
- *     - Ratchet Profit-Lock Progresivo sobre el 35% Runner (+0.20R al tocar TP1 -> +0.65R en 1.55R -> +1.15R en 2.0R -> Chandelier 2.1x ATR hasta 2.8R).
- *  5) Tesorería Simple Earn Flexible USDT/USDC (6.5% APR conservador sobre liquidez protegida mientras espera setups Ring >= 70).
+ * Reglas:
+ *  1) Escudo 4h: no compra contra 4h BEAR ni vende contra 4h BULL.
+ *  2) BTC CHOP <= 55, activo CHOP <= 53, y solo los 2 pares más fuertes o más débiles.
+ *  3) Ring Score >= 70 en Core-8 (>= 78 en los pares del radar) + CVD comprador >= 50%.
+ *  4) Stop a 2.1x ATR, venta del 65% en 0.82R y stop que sube con el precio (+0.20R, +0.65R, +1.15R) hasta 2.8R.
  */
 
 import { computeIndicatorBundle, choppinessIndex } from './indicators.js';
@@ -190,8 +185,7 @@ export function computeProgressiveRatchetStop({
 }
 
 /**
- * Evalúa el estado global del mercado con reglas Precision-90 (85.7%–91.7% WR, PF 6.29)
- * usando estrictamente velas cerradas (cero look-ahead bias).
+ * Evalúa el estado global del mercado usando estrictamente velas cerradas (cero look-ahead bias).
  */
 export function evaluateOmegaAutonomousState({
   candles1hBySymbol,
@@ -223,7 +217,7 @@ export function evaluateOmegaAutonomousState({
     return {
       ready: false,
       globalRegime: 'SINCRONIZANDO',
-      globalRegimeLabel: 'Sincronizando Precision-90 (1h/4h + Order-Flow CVD + Tesorería Flexible)...',
+      globalRegimeLabel: 'Sincronizando velas de 1h y 4h...',
       btcChop14: null,
       bullBreadthCount: 0,
       bearBreadthCount: 0,
@@ -232,7 +226,6 @@ export function evaluateOmegaAutonomousState({
       rankings: [],
       ringTelemetry: [],
       globalRadarSummary: globalRadar,
-      treasuryEarnAprPct: 6.5,
       fundingCarryOpportunities: [],
       candidates: []
     };
@@ -289,8 +282,8 @@ export function evaluateOmegaAutonomousState({
   const globalBull = bullCount >= 4 && btcClose > btcEma50;
   const globalBear = bearCount >= 4 && btcClose < btcEma50;
 
-  let globalRegime = 'TESORERIA_ANTI_SERRUCHO';
-  let globalRegimeLabel = `Tesorería Flexible +6.5% APR Activa (BTC CHOP ${btcChop.toFixed(1)} · ${bullCount}/7 alcistas) — Esperando Sniper Ring ≥ ${minRingScore} (85.7%–91.7% WR)`;
+  let globalRegime = 'SIN_TENDENCIA';
+  let globalRegimeLabel = `Sin tendencia clara (BTC CHOP ${btcChop.toFixed(1)} · ${bullCount}/7 alcistas) — Esperando una señal con Ring ≥ ${minRingScore}`;
   if (btcChop <= 55 && globalBull) {
     globalRegime = 'EXPANSION_ALCISTA_ELITE';
     globalRegimeLabel = `Expansión Alcista Élite (${bullCount}/7 alcistas · BTC CHOP ${btcChop.toFixed(1)}) — Solo Top-2 Líderes con 4h Alcista y Ring ≥ ${minRingScore}`;
@@ -298,7 +291,7 @@ export function evaluateOmegaAutonomousState({
     globalRegime = 'CONTRACCION_BAJISTA_ELITE';
     globalRegimeLabel = allowShort
       ? `Contracción Bajista Élite (${bearCount}/7 bajistas · BTC CHOP ${btcChop.toFixed(1)}) — Solo Top-2 Rezagados con 4h Bajista y Ring ≥ ${minRingScore}`
-      : `Contracción Bajista (${bearCount}/7 bajistas) — Capital rindiendo +6.5% APR en Tesorería USDT / Oro PAXG`;
+      : `Contracción Bajista (${bearCount}/7 bajistas) — Capital en USDT u oro PAXG`;
   }
 
   const availableCoreCryptos = CRYPTO_UNIVERSE.filter((s) => coreSymbols.includes(s));
@@ -413,7 +406,7 @@ export function evaluateOmegaAutonomousState({
     const sepAtr = Math.abs(ema20 - ema50) / atr;
 
     let cand = null;
-    let rejectionReason = sChop > 53 || btcChop > 55 ? 'TESORERIA_ACTIVA_CHOP' : 'ESPERANDO_GATILLO_90WR';
+    let rejectionReason = sChop > 53 || btcChop > 55 ? 'SIN_TENDENCIA_CHOP' : 'ESPERANDO_GATILLO';
 
     if (atr / close < rt * 2.0) {
       rejectionReason = 'RECHAZADO_RANGO_COMISION';
@@ -756,7 +749,7 @@ export function evaluateOmegaAutonomousState({
           riskFraction,
           maxOpenPositions
         });
-        rejectionReason = 'APROBADO_SNIPER_90WR';
+        rejectionReason = 'APROBADO_SNIPER';
         candidates.push({
           ...cand,
           ringScore: activeRing.total,
@@ -805,7 +798,6 @@ export function evaluateOmegaAutonomousState({
     rankings,
     ringTelemetry,
     globalRadarSummary: globalRadar,
-    treasuryEarnAprPct: 6.5,
     fundingCarryOpportunities,
     candidates
   };
@@ -836,7 +828,7 @@ export function computeVolatilityTargetedSize({
 }
 
 /**
- * Simulador Histórico Multi-Mes (125+ días) del Meta-Motor Autónomo Omega v7.0 Precision-90 + Tesorería Flexible.
+ * Simulador Histórico Multi-Mes (125+ días) del Meta-Motor Autónomo Omega v7.0.
  */
 export function simulateOmegaMultiMonth({
   candles1hBySymbol,
@@ -848,8 +840,6 @@ export function simulateOmegaMultiMonth({
   slippageRate = 0.00005,
   allowShort = true,
   minRingScore = 70,
-  enableTreasuryEarn = true,
-  treasuryApr = 0.065,
   maxOpenPositions = 2
 }) {
   const coreSymbols = FULL_UNIVERSE.filter(
@@ -866,8 +856,6 @@ export function simulateOmegaMultiMonth({
       initialCapitalCop: safeCapitalCop,
       finalCapitalCop: safeCapitalCop,
       netPnlCop: 0,
-      tradingNetPnlCop: 0,
-      treasuryYieldCop: 0,
       netReturnPct: 0,
       maxDrawdownPct: 0,
       totalTrades: 0,
@@ -902,7 +890,6 @@ export function simulateOmegaMultiMonth({
   let cashCop = safeCapitalCop;
   let peakCop = safeCapitalCop;
   let maxDdPct = 0;
-  let treasuryYieldCop = 0;
   const openPos = [];
   const trades = [];
   const cooldownUntil = {};
@@ -915,14 +902,6 @@ export function simulateOmegaMultiMonth({
   for (let i = 210; i < minLen; i++) {
     const barTs = aligned.BTCUSDT[i].closeTime ?? aligned.BTCUSDT[i].openTime;
     const mKey = new Date(barTs).toISOString().slice(0, 7);
-
-    // 0) Tesorería Simple Earn Flexible USDT/USDC sobre efectivo libre
-    if (enableTreasuryEarn && cashCop > 0 && treasuryApr > 0) {
-      const hourlyEarn = cashCop * (treasuryApr / (365 * 24));
-      cashCop += hourlyEarn;
-      treasuryYieldCop += hourlyEarn;
-      monthlyBreakdown[mKey] = round2((monthlyBreakdown[mKey] || 0) + hourlyEarn);
-    }
 
     // 1) Gestionar salidas con Ratchet Profit-Lock Progresivo (Stop-Loss evaluado primero)
     for (let pIdx = openPos.length - 1; pIdx >= 0; pIdx--) {
@@ -1483,17 +1462,12 @@ export function simulateOmegaMultiMonth({
       ? round2(((totalEvaluatedBars - totalAcceptedSetups) / totalEvaluatedBars) * 100)
       : 0;
 
-  const totalNetWithTreasury = round2(summary.netPnlCop + treasuryYieldCop);
-  const realizedFinalCop = round2(safeCapitalCop + totalNetWithTreasury);
-
   return {
     initialCapitalCop: safeCapitalCop,
-    finalCapitalCop: realizedFinalCop,
+    finalCapitalCop: round2(safeCapitalCop + summary.netPnlCop),
     markToMarketCapitalCop: round2(finalEquityCop),
-    tradingNetPnlCop: summary.netPnlCop,
-    treasuryYieldCop: round2(treasuryYieldCop),
-    netPnlCop: totalNetWithTreasury,
-    netReturnPct: round2((totalNetWithTreasury / safeCapitalCop) * 100),
+    netPnlCop: summary.netPnlCop,
+    netReturnPct: round2((summary.netPnlCop / safeCapitalCop) * 100),
     maxDrawdownPct: round2(maxDdPct),
     totalTrades: summary.totalTrades,
     winRatePct: summary.winRatePct,

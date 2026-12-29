@@ -17,6 +17,8 @@ const state = {
 const fmtCop = (v) => `${Number(v) < 0 ? '-' : ''}$${Math.round(Math.abs(Number(v) || 0)).toLocaleString('es-CO')} COP`;
 const fmtSignedCop = (v) => `${Number(v) >= 0 ? '+' : ''}${fmtCop(v)}`;
 const fmtPct = (v) => `${Number(v) >= 0 ? '+' : ''}${(Number(v) || 0).toFixed(2)}%`;
+const fmtUsd = (v) => `$${Math.round(Number(v) || 0).toLocaleString('es-CO')}`;
+const fmtLevel = (v) => (v == null ? '—' : `$${Number(Number(v).toPrecision(8))}`);
 
 async function api(path, options = {}) {
   const relPath = path.startsWith('/') ? `.${path}` : path;
@@ -193,8 +195,7 @@ function initDialogs() {
         await api('/api/auth/verify-pin', { method: 'POST', body: JSON.stringify({ pin: candidate }) });
         state.pin = candidate;
         sessionStorage.setItem('pulso_pin', candidate);
-        document.getElementById('pin-input').value = '';
-        showToast('PIN de Producción verificado. Control remoto desbloqueado.');
+        location.reload(); // la cartera y el tiempo real se piden de nuevo, ya con el PIN
       } catch (err) {
         showToast(err.message);
       }
@@ -262,8 +263,24 @@ function connectRealtimeStream() {
       state.dashboard.omegaStatus = data.omegaStatus;
       renderOmegaAutopilot(data.omegaStatus);
     }
+    if (data.trend) {
+      state.dashboard.trend = data.trend;
+      renderTrend(data.trend);
+    }
     renderMtfTable(data.mtfMatrix);
     renderLegendsCouncil();
+  });
+
+  es.addEventListener('rebound', (ev) => {
+    if (!state.dashboard) return;
+    state.dashboard.rebound = JSON.parse(ev.data);
+    renderRebound(state.dashboard.rebound);
+  });
+
+  es.addEventListener('flash', (ev) => {
+    if (!state.dashboard) return;
+    state.dashboard.flash = JSON.parse(ev.data);
+    renderFlash(state.dashboard.flash);
   });
 
   es.addEventListener('trade', (ev) => {
@@ -274,6 +291,8 @@ function connectRealtimeStream() {
       showToast(`Posición ${data.position.side} abierta en ${data.symbol}.`);
     } else if (data.type === 'CLOSE') {
       showToast(`Cierre ${data.trade.symbol}: ${fmtSignedCop(data.trade.netPnlCop)} (${fmtPct(data.trade.pnlPct)})`);
+    } else if (data.type === 'STRATEGY') {
+      showToast(data.message);
     }
     api('/api/dashboard').then((d) => {
       state.dashboard = d;
@@ -284,6 +303,8 @@ function connectRealtimeStream() {
   es.onerror = () => {
     const pill = document.getElementById('ws-live-pill');
     pill.innerHTML = '<span class="pulse-dot" aria-hidden="true"></span> RECONECTANDO STREAM...';
+    // Si el servidor se reinicia, el navegador puede dar la conexión por cerrada y no volver a intentarlo
+    if (es.readyState === EventSource.CLOSED) setTimeout(connectRealtimeStream, 5000);
   };
 }
 
@@ -308,6 +329,9 @@ function renderDashboard() {
 
   updateWsBadge(d.realtime);
   renderPortfolioKpis(d.portfolio);
+  renderFlash(d.flash);
+  renderTrend(d.trend);
+  renderRebound(d.rebound);
 
   const c = d.colombia;
   document.getElementById('kpi-usdtcop').textContent = `$${Math.round(c.usdtCopRate).toLocaleString('es-CO')} COP`;
@@ -317,7 +341,13 @@ function renderDashboard() {
   document.getElementById('live-tf-select').value = d.settings.interval;
   document.getElementById('live-direction-select').value = String(Boolean(d.settings.allowShort));
 
-  document.getElementById('set-mode').value = d.settings.mode;
+  const modeSelect = document.getElementById('set-mode');
+  if (![...modeSelect.options].some((o) => o.value === d.settings.mode)) {
+    modeSelect.add(new Option(`${d.settings.mode} — Conectado a Binance`, d.settings.mode));
+  }
+  modeSelect.value = d.settings.mode;
+  document.getElementById('strategy-engine-group').hidden = !d.settings.strategyEngine;
+  if (d.settings.strategyEngine) document.getElementById('set-strategy-engine').value = d.settings.strategyEngine;
   document.getElementById('set-auto-paper').checked = Boolean(d.settings.autoPaperExecute);
   document.getElementById('set-partial-tp1').checked = Boolean(d.settings.enablePartialTp1);
   if (document.getElementById('set-hard-stop')) {
@@ -331,6 +361,11 @@ function renderDashboard() {
   }
   document.getElementById('set-max-daily').value = d.settings.riskGuards.maxDailyLossPct;
   document.getElementById('set-max-dd').value = d.settings.riskGuards.maxDrawdownPct;
+  if (document.getElementById('set-flash-dd')) {
+    document.getElementById('set-flash-dd').value = d.settings.riskGuards.flashMaxDrawdownPct || 18;
+  }
+  document.getElementById('set-trend-dd').value = d.settings.riskGuards.trendMaxDrawdownPct || 35;
+  document.getElementById('set-rebound-dd').value = d.settings.riskGuards.reboundMaxDrawdownPct || 50;
   document.getElementById('masked-key-hint').textContent = d.settings.hasBinanceKeys
     ? `(Guardada: ${d.settings.binanceApiKeyMasked})`
     : '(Sin configurar)';
@@ -350,6 +385,201 @@ function renderDashboard() {
   drawCandleChart();
 }
 
+const STRATEGY_MODES = {
+  PAPER_PRO: 'SIMULACIÓN EN VIVO',
+  TESTNET_SPOT: 'BINANCE SPOT TESTNET',
+  TESTNET_FUTURES: 'BINANCE FUTURES 1X TESTNET',
+  LIVE_SPOT: 'DINERO REAL SPOT'
+};
+const strategyMode = ({ canTrade }) => (canTrade ? STRATEGY_MODES[state.dashboard.settings.mode] || state.dashboard.settings.mode : 'SOLO SEÑAL: NO OPERA EN ESTE MODO');
+const inBogota = (time, format) => new Date(time).toLocaleString('es-CO', { timeZone: 'America/Bogota', ...format });
+const fmtHour = (time) => inBogota(time, { hour: 'numeric', minute: '2-digit' });
+
+/** Aviso y botón de reanudar, iguales en la tarjeta de cada estrategia. */
+function renderStrategyAlert(prefix, { paused, problem }) {
+  const alertEl = document.getElementById(`${prefix}-alert`);
+  const warnings = [paused && `En pausa: ${paused.reason}.`, problem].filter(Boolean);
+  alertEl.textContent = warnings.join(' ');
+  alertEl.hidden = !warnings.length;
+  document.getElementById(`btn-${prefix}-resume`).hidden = !paused;
+}
+
+function renderFlash(flash) {
+  const card = document.getElementById('flash-card');
+  if (!card) return;
+  card.hidden = !flash?.enabled;
+  if (card.hidden) return;
+
+  const dirLabel = flash.allowShort ? 'COMPRA LONG + VENTA SHORT 1X + ARBITRAJE' : 'COMPRA RÁPIDA SPOT + ARBITRAJE';
+  document.getElementById('flash-eyebrow').textContent = `TURBO FLASH v8.0 · ${dirLabel} · ${strategyMode(flash)}`;
+  renderStrategyAlert('flash', flash);
+
+  const held = (state.dashboard?.portfolio?.openPositions || []).filter((p) => p.strategyId === 'turbo_flash');
+  const g1 = flash.reboundGear;
+  const g2 = flash.sniperGear;
+  const g3 = flash.arbGear;
+
+  if (flash.paused) {
+    document.getElementById('flash-headline').textContent = 'Turbo Flash en pausa: capital protegido en USDT';
+  } else if (held.length) {
+    const syms = held.map((p) => `${p.symbol.replace('USDT', '')} (${p.side})`).join(', ');
+    document.getElementById('flash-headline').textContent = `${held.length} operación(es) activa(s) vigiladas cada 200 ms por WebSocket: ${syms}`;
+  } else if (g1?.triggered || (g2?.activeSignals || 0) > 0) {
+    document.getElementById('flash-headline').textContent = 'Señal rápida detectada: ejecutando orden y activando cosecha por tick';
+  } else {
+    document.getElementById('flash-headline').textContent = `Vigilando ${flash.coins || 24} monedas líquidas y 20 rutas triangulares en tiempo real`;
+  }
+
+  const lastSig = flash.lastSignalAt
+    ? `Última ejecución rápida: ${inBogota(flash.lastSignalAt, { day: 'numeric', month: 'short' })} ${fmtHour(flash.lastSignalAt)}.`
+    : 'Listo para disparar en cuanto aparezca una dislocación limpia.';
+  const arbSummary = flash.arbCapturesCount > 0 ? ` Arbitrajes capturados: ${flash.arbCapturesCount} (+$${flash.arbNetUsdt} USDT).` : '';
+  document.getElementById('flash-next').textContent = `${lastSig}${arbSummary} Freno automático de cartera en -${flash.maxDrawdownPct}%.`;
+
+  if (g1?.windows?.length) {
+    document.getElementById('flash-windows').innerHTML = g1.windows
+      .map((w) => {
+        const chg = w.marketPct === null ? 'sincronizando' : fmtPct(w.marketPct);
+        return `<span class="tag ${w.triggered ? 'tag-buy' : 'tag-hold'}">Mercado ${w.minutes}m: ${chg} (gatillo -${w.dropPct}%)</span>`;
+      })
+      .join(' ');
+    const nearest = (g1.nearestCoins || [])
+      .slice(0, 3)
+      .map((c) => `${c.symbol.replace('USDT', '')} (${fmtPct(c.worstDropPct)})`)
+      .join(' · ');
+    const g1Badge = document.getElementById('flash-g1-badge');
+    g1Badge.textContent = g1.triggered ? 'DISPARO COMPRA' : `${g1.coinsEvaluated || flash.coins} MONEDAS`;
+    g1Badge.className = `tag ${g1.triggered ? 'tag-buy' : 'tag-ok'}`;
+    document.getElementById('flash-g1-detail').textContent = nearest
+      ? `Más cercanas al rebote rápido: ${nearest}. Cosecha 85% al recuperar 44% de la caída.`
+      : 'Midiendo retrocesos rápidos de 15m, 30m y 60m...';
+  }
+
+  if (g2?.ready) {
+    const g2Badge = document.getElementById('flash-g2-badge');
+    const isShortReg = g2.regime === 'CASCADA_BAJISTA_SHORT';
+    const isLongReg = g2.regime === 'IMPULSO_ALCISTA_LONG';
+    g2Badge.textContent = g2.activeSignals > 0 ? `${g2.activeSignals} SEÑAL(ES)` : g2.regime.replaceAll('_', ' ');
+    g2Badge.className = `tag ${isLongReg ? 'tag-buy' : isShortReg ? 'tag-sell' : 'tag-hold'}`;
+    const leads = (g2.leaders || []).map((s) => s.replace('USDT', '')).join(', ') || '--';
+    const lags = (g2.laggards || []).map((s) => s.replace('USDT', '')).join(', ') || '--';
+    document.getElementById('flash-g2-detail').textContent =
+      `BTC CHOP ${g2.btcChop14} · Top-2 COMPRA: ${leads} · Top-2 VENTA 1x: ${lags} (${g2.bullCount}/${g2.totalCoins} alcistas, ${g2.bearCount}/${g2.totalCoins} bajistas).`;
+  }
+
+  if (g3) {
+    const g3Badge = document.getElementById('flash-g3-badge');
+    g3Badge.textContent = g3.actionableCount > 0 ? `${g3.actionableCount} ACCIONABLE` : `${g3.totalScanned} RUTAS`;
+    g3Badge.className = `tag ${g3.actionableCount > 0 ? 'tag-buy' : 'tag-ok'}`;
+    const best = g3.bestRoute;
+    document.getElementById('flash-g3-detail').textContent = best
+      ? `Mejor ruta ahora: ${best.route} → Neto ${fmtPct(best.netProfitPct)} tras 3 comisiones (gatillo ≥ +0.06%).`
+      : 'Escaneando libros de órdenes cruzados BTC, ETH y BNB...';
+  }
+}
+
+function renderRebound(rebound) {
+  const card = document.getElementById('rebound-card');
+  card.hidden = !rebound?.enabled;
+  if (card.hidden) return;
+
+  const { windows, panic, paused, coins, closedAt, lastPanicAt } = rebound;
+  document.getElementById('rebound-eyebrow').textContent = `REBOTE DE PÁNICO · CORTO PLAZO · ${strategyMode(rebound)}`;
+  renderStrategyAlert('rebound', rebound);
+  const held = state.dashboard.portfolio.openPositions.filter((p) => p.strategyId === 'panic_rebound').length;
+  if (paused) document.getElementById('rebound-headline').textContent = 'En pausa: todo en USDT';
+  if (!windows) return;
+
+  if (!paused) {
+    document.getElementById('rebound-headline').textContent = panic
+      ? 'Cayó más de la mitad de las monedas: hay señal de compra'
+      : held
+        ? `${held} ${held === 1 ? 'compra abierta' : 'compras abiertas'}: esperando el rebote`
+        : 'Mercado en calma: esperando una caída para comprar';
+  }
+  const lastPanic = lastPanicAt ? `La última señal de compra fue el ${inBogota(lastPanicAt, { day: 'numeric', month: 'long' })} a las ${fmtHour(lastPanicAt)}` : 'Todavía no ha visto una señal de compra.';
+  document.getElementById('rebound-next').textContent = `Revisó ${coins} monedas a las ${fmtHour(closedAt)} (hora de Colombia) y lo repite cada 5 minutos. ${lastPanic}`;
+  document.getElementById('rebound-windows').innerHTML = windows
+    .map((w) => {
+      const change = w.marketPct === null ? 'sin datos' : fmtPct(w.marketPct);
+      const rule = w.active ? `compra si cae ${w.dropPct}%` : `si cae ${w.dropPct}%, solo con BTC al alza`;
+      return `<span class="tag ${w.panic ? 'tag-danger' : 'tag-ok'}">En ${w.minutes} min: ${change} (${rule})</span>`;
+    })
+    .join(' ');
+}
+
+function renderTrend(trend) {
+  const card = document.getElementById('trend-card');
+  card.hidden = !trend?.enabled;
+  if (card.hidden) return;
+
+  const { signal, paused, audit } = trend;
+  document.getElementById('trend-eyebrow').textContent =
+    `TENDENCIA DIARIA DE BTC · ${strategyMode(trend)}`;
+
+  if (signal?.ready) {
+    const total = signal.averages.length;
+    const above = signal.averages.filter((a) => a.above).length;
+    const target =
+      above === total
+        ? `todo en BTC (supera sus ${total} promedios)`
+        : above
+          ? `${signal.targetFraction * 100}% en BTC y el resto en USDT (supera ${above} de sus ${total} promedios)`
+          : `todo en USDT (BTC está por debajo de sus ${total} promedios)`;
+    document.getElementById('trend-headline').textContent = paused
+      ? 'En pausa: todo en USDT'
+      : trend.stoppedOut
+        ? 'Saltó el stop de emergencia: todo en USDT hasta la próxima decisión'
+        : `Hoy: ${target}`;
+    const when = inBogota(signal.closeTime + 1 + 86_400_000, { weekday: 'long', day: 'numeric', month: 'long', hour: 'numeric', minute: '2-digit' });
+    const held = trend.canTrade ? ` Ahora tienes ${trend.btcPct}% en BTC.` : '';
+    document.getElementById('trend-next').textContent = `BTC cerró en ${fmtUsd(signal.close)}.${held} Próxima decisión: ${when} (hora de Colombia).`;
+    document.getElementById('trend-averages').innerHTML = signal.averages
+      .map((a) => `<span class="tag ${a.above ? 'tag-ok' : 'tag-danger'}">${a.above ? '▲ sobre' : '▼ bajo'} el promedio de ${a.days} días (${fmtUsd(a.value)})</span>`)
+      .join(' ');
+  }
+
+  renderStrategyAlert('trend', trend);
+
+  document.getElementById('trend-audit').hidden = !audit;
+  if (!audit) return;
+  const year = (time) => new Date(time).getUTCFullYear();
+  const row = (label, { rule, hold }) => `
+    <tr>
+      <th>${label}</th>
+      <td>${fmtPct(rule.annualPct)}</td>
+      <td>-${rule.maxDrawdownPct}%</td>
+      <td>${fmtPct(hold.annualPct)}</td>
+      <td>-${hold.maxDrawdownPct}%</td>
+    </tr>`;
+  document.getElementById('trend-audit-tbody').innerHTML =
+    row(`Todo el historial (${year(audit.from)}–${year(audit.to)})`, audit.total) +
+    (audit.blind ? row(`Años que no se usaron para elegir la regla (2023–${year(audit.to)})`, audit.blind) : '');
+  const badYears = audit.years.filter((y) => y.rulePct < 0).map((y) => `${y.year}: ${y.rulePct}%`).join(' · ');
+  const yearsToGoal = Math.log(1.95) / Math.log(1 + audit.total.rule.annualPct / 100);
+  document.getElementById('trend-note').textContent =
+    `${fmtUsd(audit.capitalUsdt)} de ${year(audit.from)} serían ${fmtUsd(audit.finalUsdt)} hoy, con unas ${Math.round(audit.ordersPerYear)} órdenes al año.` +
+    (badYears ? ` Años con pérdida: ${badYears}.` : '') +
+    (yearsToGoal > 0 ? ` A ese ritmo, la meta de +95% tomaría unos ${yearsToGoal.toFixed(1)} años.` : '') +
+    ' El pasado no asegura el futuro: se eligió BTC sabiendo que había subido.';
+}
+
+async function handleResumeStrategy() {
+  const isReal = state.dashboard?.settings.mode === 'LIVE_SPOT';
+  const action = state.dashboard?.flash?.enabled
+    ? 'operará compras rápidas en Binance Spot con cosecha en milisegundos y stop nativo del 8.5%'
+    : state.dashboard?.rebound?.enabled
+      ? 'comprará en Binance con la próxima caída del mercado'
+      : 'comprará o venderá BTC en Binance según la señal de hoy, en menos de dos minutos';
+  if (isReal && !confirm(`¿Reanudar con dinero real? El bot ${action}.`)) return;
+  try {
+    state.dashboard = await api('/api/strategy/resume', { method: 'POST', body: '{}' });
+    renderDashboard();
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
 function renderPortfolioKpis(p) {
   const modePill = document.getElementById('mode-pill');
   modePill.textContent = `MODO: ${p.mode}`;
@@ -367,11 +597,8 @@ function renderPortfolioKpis(p) {
   const g1 = Math.min(100, Math.max(0, p.goalWinRate.currentPct));
   document.getElementById('goal1-bar').style.width = `${g1}%`;
   document.getElementById('goal1-bar-wrap').setAttribute('aria-valuenow', String(Math.round(g1)));
-  const gOpen = p.goalWinRate.guaranteedOpenWins || 0;
-  const certCount = p.goalWinRate.certifiedPairsCount || 0;
-  const certAvg = p.goalWinRate.certifiedAvgWrPct || 89.86;
   document.getElementById('goal1-detail').textContent =
-    `${p.goalWinRate.wins} cerradas + ${gOpen} TP1 aseguradas (${p.goalWinRate.total + gOpen} total) · PF: ${p.goalWinRate.profitFactor.toFixed(2)} · Pares certificados ≥80%: ${certCount} (Prom. ${certAvg}% WR)`;
+    `${p.goalWinRate.wins} de ${p.goalWinRate.total} cerradas · Profit factor ${p.goalWinRate.profitFactor.toFixed(2)}`;
 
   document.getElementById('goal2-start').textContent = `$${Math.round(p.goalGrowth.initialCop).toLocaleString('es-CO')}`;
   document.getElementById('goal2-target').textContent = `$${Math.round(p.goalGrowth.targetCop).toLocaleString('es-CO')}`;
@@ -401,9 +628,9 @@ function renderMtfTable(matrix) {
       const mCls = m.masterAction === 'BUY' ? 'tag-buy' : m.masterAction === 'SELL' ? 'tag-sell' : 'tag-hold';
       const tp = m.tradePlan || {};
       const cert = m.bestCertification;
-      const certBadge = cert?.certified
-        ? `<span class="tag tag-ok">WR ${cert.historicalWinRatePct}% ✓ (${cert.tf})</span>`
-        : `<span class="tag tag-hold">WR ${cert?.historicalWinRatePct ?? 0}% · VETADA</span>`;
+      const trades = cert?.totalTrades ?? 0;
+      const wins = Math.round(((cert?.historicalWinRatePct ?? 0) * trades) / 100);
+      const certBadge = `<span class="tag ${cert?.certified && trades >= 30 ? 'tag-ok' : 'tag-hold'}">Ganó ${wins} de ${trades}${cert ? ` (${cert.tf})` : ''}</span>`;
       return `
         <tr>
           <th>${m.symbol}</th>
@@ -412,7 +639,7 @@ function renderMtfTable(matrix) {
           <td data-label="15m">${tfTag(m.timeframes?.['15m'])}</td>
           <td data-label="30m">${tfTag(m.timeframes?.['30m'])}</td>
           <td data-label="1h">${tfTag(m.timeframes?.['1h'])}</td>
-          <td data-label="Certificación ≥80% & IA">${certBadge} · IA ${m.confidencePct}%</td>
+          <td data-label="Historial & IA">${certBadge} · IA ${m.confidencePct}%</td>
           <td data-label="Decisión Maestra"><span class="tag ${mCls}">${m.signalLabel}</span></td>
           <td data-label="TP1 / TP2 / SL">TP1 $${tp.tp1} · TP2 $${tp.tp2} · SL $${tp.stopLoss}</td>
           <td data-label="Ejecutar">
@@ -431,6 +658,7 @@ function renderMtfTable(matrix) {
       const symbol = btn.getAttribute('data-open-sym');
       const side = btn.getAttribute('data-open-side');
       const row = (state.dashboard?.mtfMatrix || []).find((x) => x.symbol === symbol);
+      if (state.dashboard?.settings.mode === 'LIVE_SPOT' && !confirm(`¿Enviar a Binance una orden ${side} de ${symbol} con dinero real?`)) return;
       btn.disabled = true;
       try {
         const res = await api('/api/trade/open', {
@@ -492,13 +720,16 @@ function renderOpenPositions(positions) {
       const sideTag = p.side === 'SHORT' ? '<span class="tag tag-sell">SHORT 1x</span>' : '<span class="tag tag-buy">LONG</span>';
       const trTag = p.tranches > 1 ? ` <span class="tag tag-warn">T${p.tranches}/3</span>` : '';
       const beTag = p.tp1Hit ? ' <span class="tag tag-ok">TP1 BE ✓</span>' : '';
+      const exits = p.target
+        ? `${fmtLevel(p.target)} o a las ${fmtHour(p.exitAt)} / stop ${fmtLevel(p.stopLoss)}`
+        : `${fmtLevel(p.tp1)} / ${fmtLevel(p.tp2)} / ${fmtLevel(p.stopLoss)}`;
       return `
         <tr>
           <th>${p.symbol}</th>
           <td data-label="Lado">${sideTag}${trTag}${beTag}</td>
-          <td data-label="Entrada → Vivo">$${p.avgEntryPrice} → $${p.currentPrice}</td>
+          <td data-label="Entrada → Vivo">${fmtLevel(p.avgEntryPrice)} → ${fmtLevel(p.currentPrice)}</td>
           <td data-label="PnL Neto COP" class="${cls}">${fmtSignedCop(p.unrealizedPnlCop)} (${fmtPct(p.unrealizedPnlPct)})</td>
-          <td data-label="TP1 / TP2 / SL">$${p.tp1} / $${p.tp2} / $${p.stopLoss}</td>
+          <td data-label="Objetivos / stop">${exits}</td>
           <td data-label="Acción"><button type="button" class="btn btn-sm btn-danger" data-close-id="${p.id}">Cerrar</button></td>
         </tr>
       `;
@@ -507,6 +738,7 @@ function renderOpenPositions(positions) {
 
   tbody.querySelectorAll('[data-close-id]').forEach((btn) => {
     btn.addEventListener('click', async () => {
+      if (state.dashboard?.settings.mode === 'LIVE_SPOT' && !confirm('¿Vender ahora esta posición en Binance con dinero real?')) return;
       btn.disabled = true;
       try {
         const res = await api('/api/trade/close', { method: 'POST', body: JSON.stringify({ positionId: btn.getAttribute('data-close-id') }) });
@@ -521,6 +753,23 @@ function renderOpenPositions(positions) {
   });
 }
 
+const EXIT_LABELS = {
+  TAKE_PROFIT_2: 'Objetivo TP2 en vivo',
+  TRAILING_BE_PROFIT: 'Candado Ratchet en ganancia',
+  FLASH_TIME: 'Rotación rápida por tiempo',
+  FLASH_PAUSE: 'Turbo Flash en pausa',
+  TRIANGULAR_ARB_3LEG: 'Arbitraje 3 patas (<1 s)',
+  REBOUND_TARGET: 'Rebotó',
+  REBOUND_TIME: 'Pasaron 4 horas',
+  REBOUND_PAUSE: 'Estrategia en pausa',
+  TREND_EXIT: 'BTC perdió la tendencia',
+  TREND_PAUSE: 'Estrategia en pausa',
+  STOP_LOSS: 'Stop',
+  MANUAL: 'Cerrada a mano',
+  PANIC_CLOSE: 'Botón «Cerrar Todo»',
+  EXTERNAL: 'Vendida fuera del bot'
+};
+
 function renderClosedTrades(trades) {
   const tbody = document.getElementById('closed-trades-tbody');
   if (!trades.length) {
@@ -534,10 +783,10 @@ function renderClosedTrades(trades) {
         <tr>
           <th>${t.symbol}</th>
           <td data-label="Lado">${t.side || 'LONG'}</td>
-          <td data-label="Entrada → Salida">$${t.entryPrice} → $${t.exitPrice}</td>
+          <td data-label="Entrada → Salida">${fmtLevel(t.entryPrice)} → ${fmtLevel(t.exitPrice)}</td>
           <td data-label="PnL Neto COP" class="${cls}">${fmtSignedCop(t.netPnlCop)}</td>
           <td data-label="%" class="${cls}">${fmtPct(t.pnlPct)}</td>
-          <td data-label="Estado">${t.tp1Hit ? 'TP1 BE · ' : ''}${escapeHtml(t.exitType || '')}</td>
+          <td data-label="Estado">${t.tp1Hit ? 'TP1 BE · ' : ''}${escapeHtml(EXIT_LABELS[t.exitType] || t.exitType || '')}</td>
         </tr>
       `;
     })
@@ -853,14 +1102,11 @@ function renderOmegaAutopilot(omega) {
   const ringTbody = document.getElementById('omega-ring-tbody');
   if (!headEl || !lineEl || !omega) return;
 
-  headEl.textContent = omega.globalRegimeLabel || 'Piloto Automático Omega v6.1 + Astra Ring monitoreando 24/7';
+  headEl.textContent = omega.globalRegimeLabel || 'Sincronizando...';
   const leaders = (omega.leaders || []).join(', ') || '--';
   const laggards = (omega.laggards || []).join(', ') || '--';
   const activeCands = (omega.candidates || []).length;
-  const carryTxt = omega.fundingCarryOpportunities?.length
-    ? ` · Carry Delta-Neutral disponible: ${omega.fundingCarryOpportunities[0].symbol} (${omega.fundingCarryOpportunities[0].annualizedAprPct}% APR)`
-    : '';
-  lineEl.textContent = `Top-2 Líderes Élite: ${leaders} · Top-2 Rezagados Élite: ${laggards} · Tesorería Flexible: +${omega.treasuryEarnAprPct || 6.5}% APR sobre liquidez libre · Señales Sniper 90% listas ahora: ${activeCands}${carryTxt}`;
+  lineEl.textContent = `Los 2 más fuertes: ${leaders} · Los 2 más débiles: ${laggards} · Señales listas ahora: ${activeCands}`;
 
   const gr = omega.globalRadarSummary;
   if (radarEl && gr?.totalScanned) {
@@ -868,8 +1114,8 @@ function renderOmegaAutopilot(omega) {
       .slice(0, 5)
       .map((x) => `${x.symbol} (${x.priceChangePct >= 0 ? '+' : ''}${x.priceChangePct}% · $${x.quoteVolumeM}M)`)
       .join(', ');
-    radarEl.textContent = `Radar Global Binance (Estilo Astra): ${gr.totalScanned.toLocaleString('es-CO')} pares escaneados → ${gr.totalRejected.toLocaleString('es-CO')} rechazados (${gr.rejectionRatePct}% rechazo por liquidez <$25M o fallo Sell-Test >0.06%) · Top aprobados: ${topSurv || '--'}`;
-    if (rejPill) rejPill.textContent = `RECHAZO RADAR: ${gr.rejectionRatePct}%`;
+    radarEl.textContent = `Radar de Binance: ${gr.totalScanned.toLocaleString('es-CO')} pares escaneados → ${gr.totalRejected.toLocaleString('es-CO')} rechazados (${gr.rejectionRatePct}%, por mover menos de $25M al día o tener un diferencial mayor a 0.06%) · Top aprobados: ${topSurv || '--'}`;
+    if (rejPill) rejPill.textContent = `RADAR: ${gr.approvedCount ?? "--"} PARES APTOS`;
   }
 
   if (ringTbody && Array.isArray(omega.ringTelemetry) && omega.ringTelemetry.length) {
@@ -879,7 +1125,7 @@ function renderOmegaAutopilot(omega) {
         const ringCls = row.ringScore >= 78 ? 'tag-ok' : passedRing ? 'tag-buy' : 'tag-hold';
         const flowCls = row.cvd3hPct >= 52 ? 'text-ok' : row.cvd3hPct <= 48 ? 'text-danger' : 'muted';
         const spreadBadge = row.spreadPct <= 0.06 ? `${row.spreadPct}% ✓` : `${row.spreadPct}% ⚠`;
-        const vCls = row.verdict === 'APROBADO_SNIPER_90WR' || row.verdict === 'APROBADO_EJECUCION' ? 'tag-ok' : row.verdict.startsWith('VETO_') || row.verdict.startsWith('RECHAZADO_') ? 'tag-danger' : 'tag-hold';
+        const vCls = row.verdict.startsWith('APROBADO') ? 'tag-ok' : row.verdict.startsWith('VETO_') || row.verdict.startsWith('RECHAZADO_') ? 'tag-danger' : 'tag-hold';
         const gemBadge = row.isRadarGem ? ' <span class="tag tag-warn">RADAR</span>' : '';
         return `
           <tr>
@@ -905,9 +1151,9 @@ function renderOmega125dAudit(audit) {
 
   box.hidden = false;
   const rows = [
-    ['Smart Limit Maker 0.00% (USDC/FDUSD Post-Only)', audit.smartMakerZero],
-    ['Taker con BNB 0.075% + 0.03% Slippage', audit.takerBnb],
-    ['Prueba Estrés Severa (0.10% Fee + 0.05% Doble Slip)', audit.harshStress]
+    ['Sin comisiones (irreal: Binance siempre cobra)', audit.smartMakerZero],
+    ['Con BNB: 0.075% + 0.03% de deslizamiento', audit.takerBnb],
+    ['Sin BNB: 0.10% + 0.05% de deslizamiento', audit.harshStress]
   ];
 
   tbody.innerHTML = rows
@@ -919,7 +1165,6 @@ function renderOmega125dAudit(audit) {
         .filter(([m]) => m >= '2026-09')
         .map(([m, val]) => `${m}: ${fmtSignedCop(val)}`)
         .join(' · ');
-      const treasTxt = r.treasuryYieldCop ? ` [incl. +${fmtCop(r.treasuryYieldCop)} Tesorería]` : '';
       const recTxt = r.recentWindow?.totalTrades ? ` · Dic 19–28: ${r.recentWindow.winRatePct}% WR (${fmtSignedCop(r.recentWindow.netPnlCop)})` : '';
       return `
         <tr>
@@ -927,7 +1172,7 @@ function renderOmega125dAudit(audit) {
           <td>${r.totalTrades}</td>
           <td><strong>${r.winRatePct}%</strong></td>
           <td><strong>${r.profitFactor}</strong></td>
-          <td class="${cls}">${fmtSignedCop(r.netPnlCop)} (${fmtPct(r.netReturnPct)})${escapeHtml(treasTxt)}</td>
+          <td class="${cls}">${fmtSignedCop(r.netPnlCop)} (${fmtPct(r.netReturnPct)})</td>
           <td class="${oosCls}"><strong>${r.outOfSample?.winRatePct ?? 0}% WR</strong> (${fmtSignedCop(r.outOfSample?.netPnlCop ?? 0)})${escapeHtml(recTxt)}</td>
           <td>${r.maxDrawdownPct}%</td>
           <td>${escapeHtml(monthsStr)}</td>
@@ -951,14 +1196,14 @@ async function handleRunOmega125dAudit() {
     if (state.dashboard) state.dashboard.omega125dAudit = audit;
     renderOmega125dAudit(audit);
     if (state.dashboard?.productionReadiness) renderProductionReadiness(state.dashboard.productionReadiness);
-    showToast(`Auditoría 125 días completada: Smart Maker ${fmtSignedCop(audit.smartMakerZero.netPnlCop)} (${fmtPct(audit.smartMakerZero.netReturnPct)}).`);
+    showToast(`Auditoría de 125 días con comisión BNB: ${fmtSignedCop(audit.takerBnb.netPnlCop)} (${fmtPct(audit.takerBnb.netReturnPct)}).`);
   } catch (err) {
     if (state.dashboard?.productionReadiness) renderProductionReadiness(state.dashboard.productionReadiness);
     else prog.value = 1;
     showToast(err.message);
   } finally {
     btn.disabled = false;
-    btn.textContent = 'Auditar 125 Días Omega v6 (4 Meses)';
+    btn.textContent = 'Auditar 125 días de Omega';
   }
 }
 
@@ -974,7 +1219,7 @@ function renderProductionReadiness(readiness) {
   prog.max = readiness.totalGatesCount || 5;
   prog.value = readiness.passedGatesCount || 0;
   prog.classList.toggle('progress-ready', Boolean(readiness.readyForRealMoney));
-  progLabel.textContent = `Puertas institucionales superadas: ${readiness.passedGatesCount} / ${readiness.totalGatesCount}`;
+  progLabel.textContent = `Puertas superadas: ${readiness.passedGatesCount} / ${readiness.totalGatesCount}`;
 
   verdictEl.textContent = readiness.verdict;
   verdictEl.className = readiness.readyForRealMoney ? 'text-ok' : 'text-warn';
@@ -983,7 +1228,7 @@ function renderProductionReadiness(readiness) {
   if (readiness.historicalV4Lesson && readiness.historicalV4Lesson.totalTrades > 0) {
     const h = readiness.historicalV4Lesson;
     lessonEl.hidden = false;
-    lessonEl.textContent = `Lección Empírica Archivada (v4 · Dic 15–19): ${h.totalTrades} ops reales en vivo (${h.winningTrades} ganadas = ${h.winRatePct}% WR), pero Payoff ${h.payoffRatio}x (+$${Math.round(h.avgWinCop)} vs -$${Math.round(h.avgLossCop)} COP) dejó ${fmtSignedCop(h.netPnlCop)}. Corregido en v5 con 1 solo tramo asimétrico.`;
+    lessonEl.textContent = `Registro en simulación (v4 · Dic 15–19): ${h.totalTrades} operaciones (${h.winningTrades} ganadas = ${h.winRatePct}% WR), pero Payoff ${h.payoffRatio}x (+$${Math.round(h.avgWinCop)} vs -$${Math.round(h.avgLossCop)} COP) dejó ${fmtSignedCop(h.netPnlCop)}.`;
   } else {
     lessonEl.hidden = true;
   }
@@ -1117,6 +1362,9 @@ async function boot() {
     }
   });
 
+  document.getElementById('btn-flash-resume')?.addEventListener('click', handleResumeStrategy);
+  document.getElementById('btn-trend-resume').addEventListener('click', handleResumeStrategy);
+  document.getElementById('btn-rebound-resume').addEventListener('click', handleResumeStrategy);
   document.getElementById('btn-ai-thesis').addEventListener('click', handleAiThesis);
   document.getElementById('btn-run-tournament').addEventListener('click', handleRunTournament);
   document.getElementById('btn-run-forward-suite').addEventListener('click', handleRunForwardSuite);
@@ -1130,7 +1378,7 @@ async function boot() {
     });
     state.dashboard = res.dashboard;
     renderDashboard();
-    showToast(`Configuración ganadora (${w.shortName} · ${w.interval}) activada en producción.`);
+    showToast(`Configuración ganadora (${w.shortName} · ${w.interval}) guardada para el laboratorio.`);
   });
 
   document.getElementById('btn-scan-arb').addEventListener('click', handleScanArbitrage);
@@ -1150,6 +1398,7 @@ async function boot() {
         method: 'POST',
         body: JSON.stringify({
           mode: document.getElementById('set-mode').value,
+          strategyEngine: state.dashboard?.settings.strategyEngine && document.getElementById('set-strategy-engine').value,
           autoPaperExecute: document.getElementById('set-auto-paper').checked,
           enablePartialTp1: document.getElementById('set-partial-tp1').checked,
           enableExchangeHardStop: document.getElementById('set-hard-stop')?.checked ?? true,
@@ -1157,7 +1406,10 @@ async function boot() {
           maxOrderCop: Number(document.getElementById('set-max-order')?.value) || 75000,
           riskGuards: {
             maxDailyLossPct: Number(document.getElementById('set-max-daily').value),
-            maxDrawdownPct: Number(document.getElementById('set-max-dd').value)
+            maxDrawdownPct: Number(document.getElementById('set-max-dd').value),
+            flashMaxDrawdownPct: Number(document.getElementById('set-flash-dd')?.value) || 18,
+            trendMaxDrawdownPct: Number(document.getElementById('set-trend-dd').value),
+            reboundMaxDrawdownPct: Number(document.getElementById('set-rebound-dd').value)
           },
           binanceApiKey: document.getElementById('set-binance-key').value,
           binanceApiSecret: document.getElementById('set-binance-secret').value,
@@ -1211,7 +1463,7 @@ async function boot() {
 
       const res = await api('/api/binance/preflight', {
         method: 'POST',
-        body: JSON.stringify({ useTestnet, marketType, pilotCapitalCop, testSymbol: 'SOLUSDT' })
+        body: JSON.stringify({ useTestnet, marketType, pilotCapitalCop })
       });
 
       box.hidden = false;
@@ -1260,8 +1512,26 @@ async function boot() {
     document.getElementById('pilot-cap-input').value = document.getElementById('set-pilot-cap').value || 150000;
     document.getElementById('pilot-order-input').value = document.getElementById('set-max-order').value || 75000;
     const curMode = document.getElementById('set-mode').value;
-    if (['LIVE_SPOT', 'LIVE_FUTURES_1X', 'TESTNET_SPOT', 'TESTNET_FUTURES'].includes(curMode)) {
+    if (['LIVE_SPOT', 'TESTNET_SPOT', 'TESTNET_FUTURES'].includes(curMode)) {
       document.getElementById('pilot-mode-select').value = curMode;
+    }
+    const { flash, trend, rebound } = state.dashboard || {};
+    const { audit, maxDrawdownPct } = trend || {};
+    document.getElementById('pilot-strategy-text').textContent = flash?.enabled
+      ? 'El bot operará por ti con Turbo Flash en Binance Spot: vigila las 24 monedas más líquidas, compra caídas rápidas o líderes en impulso con escudo 4h, cosecha el 80%–85% al instante por WebSocket y deja un stop nativo del 8.5% en Binance.'
+      : rebound?.enabled
+        ? 'El bot leerá tu saldo de Binance y operará por ti con el Rebote de pánico, sin pasar del tope que pongas aquí: cuando cae todo el mercado compra hasta 4 monedas, una cuarta parte del capital en cada una, y las vende a las 4 horas o antes. Con un tope por orden menor a esa cuarta parte queda dinero sin usar.'
+        : 'El bot leerá tu saldo de Binance y comprará y venderá BTC por ti según su tendencia diaria, sin pasar del tope que pongas aquí.';
+    if (flash?.enabled) {
+      document.getElementById('pilot-risk-text').textContent =
+        `Puedes perder parte de este dinero: en 90 días reales (138.240 velas con comisión BNB y deslizamiento) la cartera tuvo una peor caída de 5.74%. Si cae ${flash.maxDrawdownPct}%, el bot vende todo a USDT y se pausa hasta que lo reanudes.`;
+    } else if (rebound?.enabled) {
+      document.getElementById('pilot-risk-text').textContent =
+        `Puedes perder parte de este dinero: en la prueba 4 de cada 10 ventas perdieron, la cartera llegó a caer 40% desde su máximo y más de la mitad de la ganancia de 2025–2026 salió de un solo día, así que pudo ser suerte. Si cae ${rebound.maxDrawdownPct}%, el bot vende todo y espera a que lo reanudes.`;
+    } else if (audit) {
+      const badYears = audit.years.filter((y) => y.rulePct < 0).map((y) => y.year).join(', ');
+      document.getElementById('pilot-risk-text').textContent =
+        `Puedes perder parte de este dinero: con estas reglas la cartera llegó a caer ${audit.total.rule.maxDrawdownPct}% desde su máximo y perdió en ${badYears}. Si cae ${maxDrawdownPct}%, el bot vende todo y espera a que lo reanudes.`;
     }
     pilotAck.checked = false;
     pilotErr.hidden = true;
@@ -1287,6 +1557,11 @@ async function boot() {
       pilotErr.textContent = 'Debes marcar la casilla de confirmación de riesgo antes de activar dinero real.';
       pilotErr.hidden = false;
       pilotAck.focus();
+      return;
+    }
+    if (isReal && !state.cloudEngine && !state.dashboard?.trend) {
+      pilotErr.textContent = 'Reinicia el servidor: todavía corre la versión anterior, que opera con Omega.';
+      pilotErr.hidden = false;
       return;
     }
 
@@ -1318,7 +1593,7 @@ async function boot() {
       renderDashboard();
       livePilotDialog.close();
       showToast(
-        `${res.activatedMode} activo: $${res.deployableUsdt} USDT (${fmtCop(res.deployableCop)}) sincronizados con Stop-Loss nativo en Binance.`
+        `${res.activatedMode} conectado: el bot usará hasta $${res.deployableUsdt} USDT (${fmtCop(res.deployableCop)}).`
       );
     } catch (err) {
       pilotErr.textContent = err.message;

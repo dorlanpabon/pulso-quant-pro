@@ -1,7 +1,7 @@
 {
   "name": "pulso-quant-pro",
   "version": "7.0.0",
-  "description": "Motor Cuantitativo Autónomo 24/7 (Omega v7.0 Precision-90 · 85.7%–91.7% WR · PF 6.29 · Smart Maker 0% + Tesorería Flexible) para Binance Colombia",
+  "description": "Panel y bot para Binance: tendencia diaria de BTC en Spot, simulación con comisiones reales y laboratorio de señales",
   "type": "module",
   "main": "src/server.js",
   "scripts": {

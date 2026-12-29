@@ -16,7 +16,9 @@ const SHARED_MODULES = [
   'backtest.js',
   'ai-brain.js',
   'forward-benchmark.js',
-  'autonomous-omega.js'
+  'autonomous-omega.js',
+  'rebound.js',
+  'flash.js'
 ];
 
 await fs.mkdir(outDir, { recursive: true });

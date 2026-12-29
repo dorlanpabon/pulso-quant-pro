@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light dark">
-  <title>PULSO QUANT PRO v7.0 — Precision-90 (85.7%–91.7% WR · PF 6.29) · Smart Maker 0% + Tesorería Flexible</title>
+  <title>Pulso Quant Pro</title>
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
@@ -12,8 +12,8 @@
     <div class="brand-group">
       <div class="brand-mark" aria-hidden="true">PQ</div>
       <div>
-        <h1 class="brand-title">PULSO QUANT PRO <span class="badge-ver">v7.0 PRECISION-90 · 85.7%–91.7% WR · PF 6.29</span></h1>
-        <p class="brand-subtitle">Escudo 4h Obligatorio · Ring Score ≥70 · Cosecha 65% en 0.82R + Ratchet · Smart Maker 0% + Tesorería +6.5% APR</p>
+        <h1 class="brand-title">PULSO QUANT PRO <span class="badge-ver">v8.0</span></h1>
+        <p class="brand-subtitle">Turbo Flash Bidireccional en Tiempo Real (COMPRA · VENTA 1x · Arbitraje Sub-Segundo)</p>
       </div>
     </div>
 
@@ -50,9 +50,167 @@
         <span id="kpi-fng-label" class="sub">Esperando ticks WebSocket...</span>
       </div>
       <div class="status-item">
-        <span class="label">Guardias de Hierro + TP1 Break-Even</span>
+        <span class="label">Límites de riesgo</span>
         <strong id="kpi-risk-badge" class="value-lg text-ok">ACTIVOS</strong>
-        <span id="kpi-risk-msg" class="sub">Cosecha 60% en TP1 + SL automático a Break-Even</span>
+        <span id="kpi-risk-msg" class="sub">Sincronizando límites...</span>
+      </div>
+    </section>
+
+    <!-- Estrategias automáticas: las ejecuta el servidor Node, así que en la versión solo navegador no aparecen -->
+    <section id="flash-card" class="card readiness-section" aria-labelledby="flash-headline" hidden>
+      <div class="panel-header-row">
+        <div>
+          <span id="flash-eyebrow" class="eyebrow">TURBO FLASH BIDIRECCIONAL v8.0 · COSECHA EN MILISEGUNDOS</span>
+          <h2 id="flash-headline">Sincronizando 24 monedas líquidas, flujo 15m/4h y arbitraje en vivo...</h2>
+          <p class="muted">Opera en ambas direcciones y cosecha al instante por WebSocket (<code>@bookTicker</code> cada 200 ms): <strong>Gear 1</strong> compra caídas sincronizadas rápidas (15–60 min) y asegura el 85% al recuperar el 44%; <strong>Gear 2</strong> abre <strong>COMPRA (LONG)</strong> en los 2 líderes o <strong>VENTA (SHORT 1x)</strong> en los 2 rezagados con escudo 4h y asegura el 80% en 0.68R; <strong>Gear 3</strong> captura arbitraje triangular de 3 patas cuando supera las 3 comisiones.</p>
+          <p id="flash-next" class="muted"></p>
+          <div id="flash-windows" class="inline-actions"></div>
+        </div>
+        <button type="button" id="btn-flash-resume" class="btn btn-ok" hidden>Reanudar Turbo Flash</button>
+      </div>
+      <p id="flash-alert" class="warning-box" role="status" hidden></p>
+
+      <div class="flash-gears-grid">
+        <article class="legend-card">
+          <div class="legend-head">
+            <h3>Gear 1 · Rebote Flash (Segundos)</h3>
+            <span id="flash-g1-badge" class="tag tag-ok">VIGILANDO 24 PARES</span>
+          </div>
+          <p id="flash-g1-detail">Midiendo barridos de 15m, 30m y 60m e intra-vela en vivo...</p>
+        </article>
+        <article class="legend-card">
+          <div class="legend-head">
+            <h3>Gear 2 · Francotirador LONG / SHORT 1x</h3>
+            <span id="flash-g2-badge" class="tag tag-hold">SINCRONIZANDO 15M+4H</span>
+          </div>
+          <p id="flash-g2-detail">Calculando CHOP 14, fuerza relativa 12h y Order-Flow Taker CVD...</p>
+        </article>
+        <article class="legend-card">
+          <div class="legend-head">
+            <h3>Gear 3 · Arbitraje 3 Patas (&lt;1 ms)</h3>
+            <span id="flash-g3-badge" class="tag tag-ok">20 RUTAS EN VIVO</span>
+          </div>
+          <p id="flash-g3-detail">Evaluando spreads netos tras 3 comisiones + margen de deslizamiento...</p>
+        </article>
+      </div>
+
+      <div tabindex="0" role="region" aria-labelledby="flash-audit-caption" class="table-wrapper">
+        <table class="labeled-responsive-table flash-table">
+          <caption id="flash-audit-caption" class="sr-only">Validación empírica de Turbo Flash Dual-Gear con comisiones reales de Binance</caption>
+          <thead>
+            <tr>
+              <th scope="col">Validación con datos reales de Binance</th>
+              <th scope="col">Operaciones</th>
+              <th scope="col">Aciertos (Prueba Ciega)</th>
+              <th scope="col">Profit Factor (Ciega)</th>
+              <th scope="col">Ganancia Neta COP</th>
+              <th scope="col">Peor caída</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">90 días (138.240 velas 15m + 4h · 0.05% fee + 0.02% slip · LONG + SHORT)</th>
+              <td>54 (39 LONG · 15 SHORT)</td>
+              <td>72.2% (<strong>76.0% ciega</strong>)</td>
+              <td>2.07 (<strong>2.53 ciega</strong>)</td>
+              <td class="text-ok">+$20.397 COP (+13.6%)</td>
+              <td>-5.57%</td>
+            </tr>
+            <tr>
+              <th scope="row">90 días Estrés Spot BNB (0.075% fee + 0.03% slip)</th>
+              <td>55 (39 LONG · 16 SHORT)</td>
+              <td>69.1% (<strong>73.1% ciega</strong>)</td>
+              <td>1.79 (<strong>2.05 ciega</strong>)</td>
+              <td class="text-ok">+$16.770 COP (+11.2%)</td>
+              <td>-5.74%</td>
+            </tr>
+            <tr>
+              <th scope="row">21 días Intensivos (120.000 velas 5m · Gear 1 Cosecha Tick)</th>
+              <td>9 (frente a 0 del rebote clásico)</td>
+              <td>88.9% (<strong>75.0% ciega</strong>)</td>
+              <td>33.23 (<strong>9.13 ciega</strong>)</td>
+              <td class="text-ok">+$5.351 COP (+3.6%)</td>
+              <td>-1.27%</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="integrity-note">Evaluado sin sesgo de futuro (el Stop-Loss se verifica siempre antes que TP1/TP2 en cada vela). En <code>LIVE_SPOT</code> ejecuta compras rápidas con stop nativo del 8.5% en servidores de Binance; las ventas en corto (<code>SHORT 1x</code>) operan en simulación <code>PAPER_PRO</code> y <code>TESTNET_FUTURES</code>. El rendimiento pasado no garantiza ganancias futuras ni elimina el riesgo de pérdida.</p>
+    </section>
+
+    <section id="rebound-card" class="card readiness-section" aria-labelledby="rebound-headline" hidden>
+      <div class="panel-header-row">
+        <div>
+          <span id="rebound-eyebrow" class="eyebrow">REBOTE DE PÁNICO · CORTO PLAZO</span>
+          <h2 id="rebound-headline">Descargando velas de 5 minutos...</h2>
+          <p class="muted">Cuando más de la mitad de las 30 monedas más negociadas se desploma en minutos, compra las que más cayeron y las vende al recuperar la mitad de la caída o a las 4 horas. Con BTC al alza también compra caídas más suaves, de 3% en una hora.</p>
+          <p id="rebound-next" class="muted"></p>
+          <p id="rebound-windows" class="inline-actions"></p>
+        </div>
+        <button type="button" id="btn-rebound-resume" class="btn btn-ok" hidden>Reanudar rebote</button>
+      </div>
+      <p id="rebound-alert" class="warning-box" role="status" hidden></p>
+      <div tabindex="0" role="region" aria-labelledby="rebound-audit-caption" class="table-wrapper">
+        <table class="labeled-responsive-table rebound-table">
+          <caption id="rebound-audit-caption" class="sr-only">Resultado histórico del rebote de pánico</caption>
+          <thead>
+            <tr>
+              <th>Medido hasta el 28 de diciembre de 2026</th>
+              <th>$44 terminaron en</th>
+              <th>Con 5 min de retraso y más costo</th>
+              <th>Ventas con ganancia</th>
+              <th>Peor caída</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th>2025–2026, años que no se usaron para elegir la regla</th>
+              <td>$88</td>
+              <td>$49</td>
+              <td>58% de 305</td>
+              <td>-36%</td>
+            </tr>
+            <tr>
+              <th>Julio de 2018 a 2019, tampoco se usaron</th>
+              <td>$89</td>
+              <td>$69</td>
+              <td>62% de 317</td>
+              <td>-25%</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="integrity-note">Incluye 0.10% de comisión y 0.05% de deslizamiento por orden. En 2025–2026 un solo día (10 de octubre de 2025) dio más de la mitad de la ganancia: sin él, $44 terminaron en $64, así que no se puede descartar que fuera suerte. En 2020–2024, los años con los que se eligió la regla, la cartera llegó a caer 40%. El computador donde corre el bot tiene que estar encendido para comprar y vender a tiempo. El pasado no asegura el futuro.</p>
+    </section>
+
+    <section id="trend-card" class="card readiness-section" aria-labelledby="trend-headline" hidden>
+      <div class="panel-header-row">
+        <div>
+          <span id="trend-eyebrow" class="eyebrow">TENDENCIA DIARIA DE BTC</span>
+          <h2 id="trend-headline">Descargando velas diarias de BTC...</h2>
+          <p id="trend-next" class="muted"></p>
+          <p id="trend-averages" class="inline-actions"></p>
+        </div>
+        <button type="button" id="btn-trend-resume" class="btn btn-ok" hidden>Reanudar tendencia</button>
+      </div>
+      <p id="trend-alert" class="warning-box" role="status" hidden></p>
+      <div id="trend-audit" hidden>
+        <div tabindex="0" role="region" aria-labelledby="trend-audit-caption" class="table-wrapper">
+          <table class="labeled-responsive-table trend-table">
+            <caption id="trend-audit-caption" class="sr-only">Resultado histórico de la regla frente a comprar BTC y esperar</caption>
+            <thead>
+              <tr>
+                <th>Medido con comisiones reales</th>
+                <th>Esta regla, al año</th>
+                <th>Su peor caída</th>
+                <th>Comprar BTC y esperar, al año</th>
+                <th>Su peor caída</th>
+              </tr>
+            </thead>
+            <tbody id="trend-audit-tbody"></tbody>
+          </table>
+        </div>
+        <p id="trend-note" class="integrity-note"></p>
       </div>
     </section>
 
@@ -61,17 +219,17 @@
       <article class="card goal-card">
         <div class="goal-head">
           <div>
-            <span class="eyebrow">META 1 · PROTOCOLO SNIPER ÉLITE ≥80%–95% WR (CERTIFICACIÓN WALK-FORWARD)</span>
-            <h2>Tasa de Acierto Efectiva (Cerradas + TP1 Asegurado)</h2>
+            <span class="eyebrow">META 1 · ACIERTOS</span>
+            <h2>Operaciones cerradas que terminaron ganando</h2>
           </div>
           <strong id="goal1-pct" class="goal-figure">0.0%</strong>
         </div>
         <div class="progress-track" role="progressbar" aria-label="Progreso hacia meta de tasa de acierto" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="goal1-bar-wrap">
           <div id="goal1-bar" class="progress-fill" style="width: 0%"></div>
         </div>
-        <p id="goal1-detail" class="muted">0 ganadoras de 0 cerradas · Profit Factor: 0.00 · Objetivo: &gt;95%</p>
+        <p id="goal1-detail" class="muted">0 de 0 cerradas · Profit factor 0.00</p>
         <p class="integrity-note">
-          <strong>Motor Asimétrico v5 (Sin Promedio en Perdedoras):</strong> Opera <strong>1 solo tramo</strong> en pares con <em>Profit Factor ≥ 1.30</em>, aplica Triple Pantalla de Elder, cosecha <strong>45% en TP1 (1.35R)</strong> y deja correr <strong>55% hasta 3.4R</strong> con Chandelier ATR.
+          <strong>Qué mirar:</strong> hay ganancia cuando el <em>profit factor</em> (lo ganado dividido entre lo perdido) pasa de 1. Un porcentaje alto de aciertos no basta: pocas pérdidas grandes lo borran.
         </p>
       </article>
 
@@ -110,14 +268,14 @@
         <div class="panel-card">
           <div id="omega-autopilot-banner" class="winner-banner">
             <div>
-              <span class="eyebrow">PILOTO AUTOMÁTICO OMEGA v7.0 PRECISION-90 (85.7%–91.7% WR · PF 6.29 · CERO MARTINGALA)</span>
-              <h3 id="omega-regime-headline">Analizando Escudo 4h, Order-Flow CVD y Tesorería Flexible en 12 activos...</h3>
-              <p id="omega-leaders-line" class="muted">Sincronizando Top-2 Fuerza Relativa, Cosecha 65% en 0.82R y Ratchet Progresivo...</p>
-              <p id="omega-radar-rejection-line" class="muted">Escaneando +3.700 pares de Binance con filtro de rechazo institucional (&gt;99%) y Sell-Test en vivo...</p>
+              <span class="eyebrow">LABORATORIO OMEGA · SOLO SIMULACIÓN</span>
+              <h3 id="omega-regime-headline">Sincronizando velas de 1h y 4h de 12 pares...</h3>
+              <p class="muted">Con comisiones reales perdió dinero entre 2021 y 2026 (profit factor 0,84). Sirve para observar el mercado, no para invertir.</p>
+              <p id="omega-leaders-line" class="muted"></p>
+              <p id="omega-radar-rejection-line" class="muted">Escaneando los pares de Binance por liquidez y diferencial...</p>
             </div>
             <div class="inline-actions">
-              <span id="omega-rejection-pill" class="tag tag-warn">RECHAZO RADAR: &gt;99%</span>
-              <span id="omega-maker-pill" class="tag tag-ok">MAKER 0% + TESORERÍA +6.5% APR</span>
+              <span id="omega-rejection-pill" class="tag tag-warn">RADAR</span>
             </div>
           </div>
 
@@ -200,7 +358,7 @@
                   <th>15m</th>
                   <th>30m</th>
                   <th>1h</th>
-                  <th>Certificación ≥80% & IA</th>
+                  <th>Historial & IA</th>
                   <th>Decisión Maestra</th>
                   <th>Plan TP1 (60% BE) / TP2 / SL</th>
                   <th>Ejecutar</th>
@@ -224,7 +382,7 @@
                       <th>Lado</th>
                       <th>Entrada → Vivo</th>
                       <th>PnL Neto COP</th>
-                      <th>TP1 / TP2 / SL</th>
+                      <th>Objetivos / stop</th>
                       <th>Acción</th>
                     </tr>
                   </thead>
@@ -310,7 +468,7 @@
           <div class="panel-header-row">
             <div>
               <h2>Torneo Walk-Forward Multi-Temporalidad (5m · 15m · 30m · 1h)</h2>
-              <p class="muted">Prueba estrategias sobre 500 velas reales de Binance (60% entrenamiento / 40% prueba ciega Out-of-Sample) con Cosecha Parcial TP1 (60% + Break-Even) y comisiones reales.</p>
+              <p class="muted">Prueba estrategias sobre 500 velas reales de Binance (60% entrenamiento / 40% prueba ciega Out-of-Sample) con Cosecha Parcial TP1 (60% + Break-Even) y comisiones reales. Entre 56 combinaciones alguna gana por suerte: no la uses con dinero real.</p>
             </div>
             <div class="controls-inline">
               <label class="field-inline">
@@ -339,12 +497,12 @@
 
           <div id="tournament-winner-banner" class="winner-banner" hidden>
             <div>
-              <span class="eyebrow">MEJOR ESTRATEGIA VERIFICADA OUT-OF-SAMPLE</span>
+              <span class="eyebrow">MEJOR RESULTADO DEL TORNEO</span>
               <h3 id="bt-winner-title">--</h3>
               <p id="bt-winner-stats" class="muted">--</p>
             </div>
             <div class="inline-actions">
-              <button type="button" id="btn-apply-winner" class="btn btn-primary">Activar en Producción</button>
+              <button type="button" id="btn-apply-winner" class="btn btn-primary">Usar en el laboratorio</button>
               <a href="./api/export/trades.csv?source=backtest" class="btn btn-ghost">Descargar CSV</a>
             </div>
           </div>
@@ -447,7 +605,7 @@
       <!-- PANEL 6: PRODUCCIÓN, DINERO DE PRUEBA ↔ REAL, GEMINI IA & TELEGRAM -->
       <div role="tabpanel" id="panel-prod" aria-labelledby="tab-prod" hidden="until-found">
         <div class="panel-card">
-          <h2>Centro de Producción: Semáforo Institucional Dinero Real, Pruebas Forward &amp; Despliegue HTTPS</h2>
+          <h2>Dinero real, ajustes y acceso remoto</h2>
           <div class="winner-banner">
             <div>
               <span class="eyebrow">DESPLIEGUE DE PRODUCCIÓN ACTIVO</span>
@@ -463,12 +621,12 @@
           <section class="card readiness-section" aria-labelledby="prod-readiness-heading">
             <div class="panel-header-row">
               <div>
-                <span class="eyebrow">AUDITORÍA FORWARD EN VIVO («DE AQUÍ EN ADELANTE») · PROTECCIÓN DE CAPITAL REAL</span>
-                <h3 id="prod-readiness-heading">Semáforo Institucional para Habilitar Dinero Real</h3>
+                <span class="eyebrow">LABORATORIO OMEGA · PRUEBA EN SIMULACIÓN</span>
+                <h3 id="prod-readiness-heading">Semáforo de Omega (la tendencia BTC se mide arriba)</h3>
                 <p id="prod-verdict-badge" class="muted" role="status" aria-live="polite">Evaluando puertas institucionales...</p>
               </div>
               <div class="controls-inline">
-                <button type="button" id="btn-run-omega-125d" class="btn btn-ok">Auditar 125 Días Omega v6 (4 Meses)</button>
+                <button type="button" id="btn-run-omega-125d" class="btn btn-ok">Auditar 125 días de Omega</button>
                 <button type="button" id="btn-run-forward-suite" class="btn btn-primary">Ejecutar Prueba Forward + Estrés (5m·15m·30m·1h)</button>
               </div>
             </div>
@@ -510,7 +668,7 @@
                       <th>Win Rate</th>
                       <th>Profit Factor</th>
                       <th>Neto Total COP</th>
-                      <th>Prueba Ciega OOS (40%)</th>
+                      <th>Último 40% del periodo</th>
                       <th>Max Drawdown</th>
                       <th>Meses Completos (Sep · Oct · Nov · Dic)</th>
                     </tr>
@@ -518,6 +676,7 @@
                   <tbody id="omega-125d-tbody"></tbody>
                 </table>
               </div>
+              <p class="integrity-note">Cuatro meses son muy poca muestra: estas mismas reglas, medidas de 2021 a 2026 con comisión BNB, perdieron 34,7%.</p>
             </div>
 
             <div id="forward-suite-box" hidden>
@@ -546,30 +705,35 @@
 
           <div class="two-col">
             <form id="settings-form" action="./api/settings" method="POST" aria-labelledby="settings-form-heading" class="card form-stack">
-              <h3 id="settings-form-heading">1. Modo de Operación y Topes de Capital Piloto</h3>
+              <h3 id="settings-form-heading">1. Estrategia, modo y límites</h3>
+              <div id="strategy-engine-group" class="field-group" hidden>
+                <label for="set-strategy-engine">Estrategia automática</label>
+                <select id="set-strategy-engine" name="strategyEngine">
+                  <option value="turbo_flash">Turbo Flash Bidireccional (LONG + SHORT · Segundos)</option>
+                  <option value="panic_rebound">Rebote de pánico clásico (solo caídas extremas)</option>
+                  <option value="btc_trend">Tendencia diaria de BTC (largo plazo)</option>
+                  <option value="omega">Omega 1h (solo simulación)</option>
+                </select>
+              </div>
               <div class="field-group">
-                <label for="set-mode">Entorno de Ejecución</label>
+                <label for="set-mode">Modo (Binance se conecta con el botón 3)</label>
                 <select id="set-mode" name="mode">
-                  <option value="PAPER_PRO">PAPER_PRO — Producción en vivo con Dinero de Prueba (LONG + SHORT 1x)</option>
-                  <option value="COPILOT">COPILOT — Solo señales tiempo real y Telegram</option>
-                  <option value="TESTNET_SPOT">TESTNET_SPOT — Dinero de prueba oficial Binance Spot Testnet</option>
-                  <option value="TESTNET_FUTURES">TESTNET_FUTURES — Dinero de prueba oficial Binance Futures Testnet</option>
-                  <option value="LIVE_SPOT">LIVE_SPOT — Dinero REAL Binance Spot (Solo compras / Oro PAXG)</option>
-                  <option value="LIVE_FUTURES_1X">LIVE_FUTURES_1X — Dinero REAL Binance Futures 1x ISOLATED (LONG + SHORT)</option>
+                  <option value="PAPER_PRO">PAPER_PRO — Simulación con precios reales</option>
+                  <option value="COPILOT">COPILOT — Solo señales y avisos, sin operar</option>
                 </select>
               </div>
 
               <div class="checkbox-inline">
                 <input type="checkbox" id="set-auto-paper" name="autoPaperExecute" checked>
-                <label for="set-auto-paper">Ejecutar automáticamente las señales confluentes v5 en Tiempo Real</label>
+                <label for="set-auto-paper">Operar automáticamente en simulación</label>
               </div>
               <div class="checkbox-inline">
                 <input type="checkbox" id="set-partial-tp1" name="enablePartialTp1" checked>
-                <label for="set-partial-tp1">Activar Cosecha Parcial TP1 (45% en 1.35R + Runner 55% Chandelier ATR)</label>
+                <label for="set-partial-tp1">Omega: vender una parte en el primer objetivo (TP1)</label>
               </div>
               <div class="checkbox-inline">
                 <input type="checkbox" id="set-hard-stop" name="enableExchangeHardStop" checked>
-                <label for="set-hard-stop">Colocar Stop-Loss Nativo en servidores de Binance (protege si cae tu internet)</label>
+                <label for="set-hard-stop">Dejar un stop en los servidores de Binance (protege si este computador se apaga)</label>
               </div>
 
               <fieldset class="fieldset-box">
@@ -581,7 +745,7 @@
                   </div>
                   <div class="field-group">
                     <label for="set-max-order">Máximo por Orden (COP)</label>
-                    <input type="number" id="set-max-order" name="maxOrderCop" value="75000" min="25000" step="5000" required>
+                    <input type="number" id="set-max-order" name="maxOrderCop" value="75000" min="35000" step="5000" required>
                   </div>
                 </div>
                 <div class="two-col-tight">
@@ -590,9 +754,21 @@
                     <input type="number" id="set-max-daily" name="maxDailyLossPct" value="3.5" min="0.5" max="20" step="0.5" required>
                   </div>
                   <div class="field-group">
-                    <label for="set-max-dd">Kill-Switch Drawdown (%)</label>
+                    <label for="set-max-dd">Omega: freno por caída (%)</label>
                     <input type="number" id="set-max-dd" name="maxDrawdownPct" value="8" min="2" max="40" step="1" required>
                   </div>
+                </div>
+                <div class="field-group">
+                  <label for="set-flash-dd">Turbo Flash: vender todo y pausar si cae (%) desde su máximo</label>
+                  <input type="number" id="set-flash-dd" name="flashMaxDrawdownPct" value="18" min="8" max="60" step="1" required>
+                </div>
+                <div class="field-group">
+                  <label for="set-rebound-dd">Rebote de pánico: vender todo y pausar si cae (%) desde su máximo</label>
+                  <input type="number" id="set-rebound-dd" name="reboundMaxDrawdownPct" value="50" min="10" max="60" step="1" required>
+                </div>
+                <div class="field-group">
+                  <label for="set-trend-dd">Tendencia BTC: vender todo y pausar si cae (%) desde su máximo</label>
+                  <input type="number" id="set-trend-dd" name="trendMaxDrawdownPct" value="35" min="10" max="60" step="1" required>
                 </div>
               </fieldset>
 
@@ -635,10 +811,10 @@
             <article class="card form-stack">
               <h3>Guía Paso a Paso para Conectar Dinero Real en Binance Colombia</h3>
               <ol class="roadmap-list">
-                <li><strong>Prepara USDT + un poco de BNB en Binance:</strong> Ten al menos <code>$15–$45 USDT</code> (≈ <code>$52.000–$155.000 COP</code>) en tu billetera Spot (o Futures si usarás <code>1x</code>) y opcionalmente <code>~$2 USDT</code> en <code>BNB</code> para pagar <code>0.075%</code> de comisión en vez de <code>0.10%</code>.</li>
-                <li><strong>Crea tu API Key Segura en Binance:</strong> Entra a Binance → <em>Perfil → Gestión de API (API Management) → Crear API (Generada por el sistema)</em>. Marca <strong>únicamente</strong> <code>Habilitar Lectura</code> y <code>Habilitar Spot y Margin Trading</code> (o <code>Futuros</code>). <strong>NUNCA marques Habilitar Retiros (Enable Withdrawals)</strong>.</li>
+                <li><strong>Prepara USDT + un poco de BNB en Binance:</strong> Ten al menos <code>$35 USDT</code> (≈ <code>$119.000 COP</code>) en tu billetera Spot, porque cada compra es una cuarta parte del capital y Binance pide mínimo <code>$5</code> por orden, también en su stop, y opcionalmente <code>~$2 USDT</code> en <code>BNB</code> para pagar <code>0.075%</code> de comisión en vez de <code>0.10%</code>.</li>
+                <li><strong>Crea tu API Key Segura en Binance:</strong> Entra a Binance → <em>Perfil → Gestión de API (API Management) → Crear API (Generada por el sistema)</em>. Marca <strong>únicamente</strong> <code>Habilitar Lectura</code> y <code>Habilitar Spot y Margin Trading</code>. <strong>NUNCA marques Habilitar Retiros (Enable Withdrawals)</strong>.</li>
                 <li><strong>Guarda y Corre el Diagnóstico Pre-Vuelo ($0 gastados):</strong> Pega tus llaves a la izquierda, pulsa <em>1. Guardar Llaves y Topes</em> y luego <em>2. Diagnóstico Pre-Vuelo ($0)</em>. El sistema sincronizará el reloj, verificará que Retiros esté apagado, leerá tu saldo USDT real y enviará una orden de simulacro oficial (<code>/api/v3/order/test</code>) a Binance sin gastar un centavo.</li>
-                <li><strong>Activa con Tope de Capital Piloto:</strong> Pulsa <em>3. Activar Capital Piloto Real…</em>. Aunque tengas más dinero en Binance, el motor <strong>solo operará hasta el Tope de Capital Piloto</strong> que autorices, sin martingala, a <code>1x</code> y colocando <strong>Stop-Loss nativo en los servidores de Binance</strong> en cada entrada.</li>
+                <li><strong>Activa con Tope de Capital Piloto:</strong> Pulsa <em>3. Activar Capital Piloto Real…</em>. Aunque tengas más dinero en Binance, el bot <strong>solo usa hasta el tope que autorices</strong>. Opera con la estrategia automática que elegiste a la izquierda y deja en Binance un <strong>stop de emergencia</strong> para lo que compra: 30% abajo en el rebote y 25% bajo el último cierre en la tendencia.</li>
               </ol>
 
               <div id="preflight-results-box" hidden>
@@ -668,7 +844,7 @@
   <!-- DIÁLOGOS NATIVOS (modern-web-guidance: dialog) -->
   <dialog id="panic-dialog" aria-labelledby="panic-title" closedby="any">
     <h1 id="panic-title">¿Cerrar todas las posiciones a USDT ahora?</h1>
-    <p>Liquidará inmediatamente todas las posiciones LONG y SHORT abiertas al precio de mercado actual.</p>
+    <p>Vende todas las posiciones al precio de mercado actual y deja la estrategia en pausa hasta que la reanudes.</p>
     <form method="dialog" class="dialog-actions">
       <button type="submit" value="cancel" class="btn btn-ghost" autofocus>Cancelar</button>
       <button type="submit" value="confirm" class="btn btn-danger">Sí, cerrar todo</button>
@@ -689,14 +865,14 @@
 
   <dialog id="pin-dialog" aria-labelledby="pin-title" closedby="any">
     <h1 id="pin-title">Desbloquear Control Remoto (PIN de Producción)</h1>
-    <p>Cuando accedes desde el celular por la URL pública HTTPS, las órdenes y ajustes requieren tu PIN de 8 caracteres.</p>
+    <p>Desde fuera de este computador hace falta el PIN de 8 caracteres para ver la cartera, dar órdenes y cambiar ajustes.</p>
     <form method="dialog" class="form-stack">
       <div class="field-group">
         <label for="pin-input">PIN de Producción</label>
         <input type="password" id="pin-input" name="pin" placeholder="Ej: A7K9P2QX" autocomplete="off" autofocus required>
       </div>
       <div class="dialog-actions">
-        <button type="submit" value="cancel" class="btn btn-ghost">Cancelar</button>
+        <button type="submit" value="cancel" formnovalidate class="btn btn-ghost">Cancelar</button>
         <button type="submit" value="confirm" class="btn btn-primary">Autorizar Sesión</button>
       </div>
     </form>
@@ -704,15 +880,15 @@
 
   <dialog id="live-pilot-dialog" aria-labelledby="live-pilot-title" closedby="closerequest">
     <h1 id="live-pilot-title">Activar Ejecución con Capital Piloto Real en Binance</h1>
-    <p>El trading algorítmico opera sobre probabilidades estadísticas (no apuestas garantizadas). Esta activación sincronizará tu saldo real en Binance respetando estrictamente tu Tope de Capital Piloto, apalancamiento máximo <code>1x</code>, cero martingala y Stop-Loss nativo en los servidores de Binance.</p>
+    <p id="pilot-strategy-text">El bot leerá tu saldo de Binance y comprará y venderá por ti, sin pasar del tope que pongas aquí.</p>
+    <p id="pilot-risk-text" class="warning-box">Puedes perder parte de este dinero.</p>
     <form id="live-pilot-form" method="dialog" class="form-stack">
       <div class="field-group">
         <label for="pilot-mode-select">Mercado Binance a Conectar</label>
         <select id="pilot-mode-select" name="pilotMode">
-          <option value="LIVE_SPOT">LIVE_SPOT — Dinero Real Binance Spot (Recomendado: Solo Compras 1x sin liquidación)</option>
-          <option value="LIVE_FUTURES_1X">LIVE_FUTURES_1X — Dinero Real Binance Futures 1x ISOLATED (LONG + SHORT)</option>
-          <option value="TESTNET_SPOT">TESTNET_SPOT — Ensayo Oficial con Llaves Binance Spot Testnet</option>
-          <option value="TESTNET_FUTURES">TESTNET_FUTURES — Ensayo Oficial con Llaves Binance Futures Testnet</option>
+          <option value="LIVE_SPOT">LIVE_SPOT — Dinero real en Binance Spot</option>
+          <option value="TESTNET_SPOT">TESTNET_SPOT — Ensayo con llaves de Binance Spot Testnet</option>
+          <option value="TESTNET_FUTURES">TESTNET_FUTURES — Ensayo de Omega con llaves de Binance Futures Testnet</option>
         </select>
       </div>
       <div class="two-col-tight">
@@ -722,12 +898,12 @@
         </div>
         <div class="field-group">
           <label for="pilot-order-input">Tope Máximo por Orden (COP)</label>
-          <input type="number" id="pilot-order-input" name="maxOrderCop" value="75000" min="25000" step="5000" required>
+          <input type="number" id="pilot-order-input" name="maxOrderCop" value="75000" min="35000" step="5000" required>
         </div>
       </div>
       <div class="checkbox-inline">
         <input type="checkbox" id="pilot-risk-ack" name="confirmRisk">
-        <label for="pilot-risk-ack">Entiendo que ninguna estrategia gana el 100% de las veces, verifiqué que mi API Key NO tiene permiso de retiros y autorizo operar únicamente hasta este Tope de Capital Piloto.</label>
+        <label for="pilot-risk-ack">Entiendo que puedo perder parte de este dinero, verifiqué que mi API Key NO tiene permiso de retiros y autorizo operar únicamente hasta este tope.</label>
       </div>
       <p id="pilot-dialog-error" class="text-danger" role="alert" hidden></p>
       <div class="dialog-actions">

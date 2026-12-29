@@ -11,6 +11,13 @@ import { evaluateMultiTimeframeMatrix, generateExecutiveAiThesis, TIMEFRAMES } f
 import { runTournament } from './vendor/backtest.js';
 import { runRollingForwardSuite, evaluateProductionReadiness } from './vendor/forward-benchmark.js';
 import { evaluateOmegaAutonomousState, simulateOmegaMultiMonth, TIER1_RADAR_GEMS } from './vendor/autonomous-omega.js';
+import {
+  FLASH_STRATEGY_ID,
+  evaluateFlashRebound,
+  evaluateFlashSniper15m,
+  evaluateLiveTriangularArb,
+  planFlashEntries
+} from './vendor/flash.js';
 
 const TRACKED_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'XRPUSDT', 'DOGEUSDT', 'AVAXUSDT', 'PAXGUSDT'];
 const ALL_AUTONOMOUS_SYMBOLS = [...TRACKED_SYMBOLS, ...TIER1_RADAR_GEMS];
@@ -100,20 +107,20 @@ export class BrowserCloudEngine {
         {
           time: new Date().toISOString(),
           level: 'CLOUD',
-          message: 'Pulso v6.0 Omega Autónomo Cloud 24/7 activo: Fuerza Relativa Transversal + Escudo Anti-Serrucho CHOP + Clímax 2.25σ.'
+          message: 'Omega opera en simulación dentro de este navegador: no usa dinero real.'
         }
       ],
       settings: {
         mode: 'PAPER_PRO',
+        strategyEngine: FLASH_STRATEGY_ID,
         strategyId: 'omega_autonomous_v6',
-        interval: '1h',
+        interval: '5m',
         feeTier: 'bnb_discount',
         autoPaperExecute: true,
         autopilotOmega: true,
-        useSmartMaker: true,
         allowShort: true,
         enablePartialTp1: true,
-        riskGuards: { maxDailyLossPct: 3.5, maxDrawdownPct: 8.0, maxOpenPositions: 2 }
+        riskGuards: { maxDailyLossPct: 3.5, maxDrawdownPct: 8.0, flashMaxDrawdownPct: 18, maxOpenPositions: 3 }
       }
     };
   }
@@ -402,7 +409,7 @@ export class BrowserCloudEngine {
     if (this.state.settings.enablePartialTp1 && !pos.tp1Hit && pos.tp1) {
       if ((pos.side === 'LONG' && exitP >= pos.tp1) || (pos.side === 'SHORT' && exitP <= pos.tp1)) {
         const feeRate = this.getFeeRate();
-        const frac = STRATEGIES[pos.strategyId]?.tp1Fraction || 0.45;
+        const frac = pos.tp1Fraction || STRATEGIES[pos.strategyId]?.tp1Fraction || 0.75;
         const pQty = pos.quantity * frac;
         const pCol = pos.costBasisUsdt * frac;
         const fee = pQty * exitP * feeRate;
@@ -461,11 +468,95 @@ export class BrowserCloudEngine {
     return this.lastOmegaState;
   }
 
+  computeCloudFlashStatus() {
+    const candles5m = {};
+    const candles15m = {};
+    for (const s of TRACKED_SYMBOLS) {
+      if (s === 'PAXGUSDT') continue;
+      if (this.candlesBySymbolTf?.[s]?.['5m']?.length) candles5m[s] = this.candlesBySymbolTf[s]['5m'];
+      if (this.candlesBySymbolTf?.[s]?.['15m']?.length) candles15m[s] = this.candlesBySymbolTf[s]['15m'];
+    }
+    const livePrices = {};
+    for (const [sym, b] of Object.entries(this.bookTickers)) {
+      if (b?.askPrice > 0) livePrices[sym] = b.askPrice;
+    }
+    const feeRate = this.getFeeRate();
+    const g1 = evaluateFlashRebound({ candles5mBySymbol: candles5m, livePrices, btcBull: true, feeRate });
+    const g2 = evaluateFlashSniper15m({
+      candles15mBySymbol: candles15m,
+      candles4hBySymbol: this.candles4hBySymbol,
+      allowShort: Boolean(this.state.settings.allowShort),
+      feeRate
+    });
+    const g3 = evaluateLiveTriangularArb({
+      bookTickers: this.bookTickers,
+      feeRate,
+      capitalUsdt: Math.max(10, this.state.cashUsdt),
+      usdtCopRate: this.colombia.usdtCopRate
+    });
+    return {
+      enabled: (this.state.settings.strategyEngine || FLASH_STRATEGY_ID) === FLASH_STRATEGY_ID,
+      canTrade: Boolean(this.state.settings.autoPaperExecute),
+      allowShort: Boolean(this.state.settings.allowShort),
+      paused: null,
+      problem: null,
+      coins: Object.keys(candles5m).length,
+      lastSignalAt: null,
+      arbCapturesCount: 0,
+      arbNetUsdt: 0,
+      maxDrawdownPct: this.state.settings.riskGuards?.flashMaxDrawdownPct || 18,
+      reboundGear: g1,
+      sniperGear: {
+        ready: g2.ready,
+        regime: g2.regime,
+        btcChop14: g2.btcChop14,
+        bullCount: g2.bullCount,
+        bearCount: g2.bearCount,
+        totalCoins: g2.totalCoins,
+        leaders: g2.leaders,
+        laggards: g2.laggards,
+        activeSignals: g2.candidates?.length || 0
+      },
+      arbGear: g3,
+      candidates: [...(g1.candidates || []), ...(g2.candidates || [])].sort((a, b) => b.score - a.score)
+    };
+  }
+
   autoAllocateBestSignals() {
     if (!this.state.settings.autoPaperExecute) return;
-    const maxPos = this.state.settings.riskGuards.maxOpenPositions || 2;
+    const maxPos = Math.max(3, this.state.settings.riskGuards.maxOpenPositions || 2);
     if (this.state.positions.length >= maxPos) return;
     const now = Date.now();
+
+    if ((this.state.settings.strategyEngine || FLASH_STRATEGY_ID) === FLASH_STRATEGY_ID) {
+      const flashStatus = this.computeCloudFlashStatus();
+      const portfolio = this.computePortfolio();
+      const plan = planFlashEntries({
+        candidates: flashStatus.candidates,
+        openPositions: this.state.positions,
+        cooldowns: Object.fromEntries([...this.lastCloseCooldown.entries()].map(([k, ts]) => [k, ts + 15 * 60_000])),
+        now,
+        equityUsdt: portfolio.totalEquityUsdt || 43.7,
+        cashUsdt: this.state.cashUsdt,
+        allowShort: Boolean(this.state.settings.allowShort),
+        isSpotMode: false
+      });
+      for (const item of plan) {
+        if (this.state.positions.length >= maxPos) break;
+        this.openPosition({
+          symbol: item.symbol,
+          side: item.side,
+          amountUsdt: item.usdt,
+          strategyId: FLASH_STRATEGY_ID,
+          tp1: item.tp1,
+          tp2: item.tp2,
+          stopLoss: item.stopLoss,
+          tp1Fraction: item.tp1Fraction,
+          reason: item.reason
+        });
+      }
+      return;
+    }
 
     const omega = this.recomputeOmegaState();
     if (!omega?.ready || !omega.candidates?.length) return;
@@ -495,7 +586,7 @@ export class BrowserCloudEngine {
     }
   }
 
-  openPosition({ symbol, side = 'LONG', amountUsdt = null, strategyId = null, trancheSizeUsdt = null, tp1 = null, tp2 = null, stopLoss = null, reason = 'Manual Cloud' }) {
+  openPosition({ symbol, side = 'LONG', amountUsdt = null, strategyId = null, trancheSizeUsdt = null, tp1 = null, tp2 = null, stopLoss = null, tp1Fraction = null, reason = 'Manual Cloud' }) {
     const book = this.bookTickers[symbol];
     if (!book) throw new Error(`Sin precio vivo para ${symbol}`);
     const cleanSide = side === 'SHORT' ? 'SHORT' : 'LONG';
@@ -523,6 +614,7 @@ export class BrowserCloudEngine {
       tranches: 1,
       entryFeeUsdt: round4(fee),
       partialRealizedUsdt: 0,
+      tp1Fraction: tp1Fraction || 0.75,
       tp1: tp1 || round6(cleanSide === 'LONG' ? execPrice * 1.01 : execPrice * 0.99),
       tp2: tp2 || round6(cleanSide === 'LONG' ? execPrice * 1.025 : execPrice * 0.975),
       tp1Hit: false,
@@ -601,8 +693,10 @@ export class BrowserCloudEngine {
   }
 
   updateSettings(patch = {}) {
-    Object.assign(this.state.settings, patch);
-    if (patch.riskGuards) Object.assign(this.state.settings.riskGuards, patch.riskGuards);
+    // Las llaves no sirven en esta versión: nunca se guardan en el navegador
+    const { riskGuards, binanceApiKey, binanceApiSecret, geminiApiKey, telegramBotToken, telegramChatId, ...rest } = patch;
+    Object.assign(this.state.settings, rest);
+    Object.assign(this.state.settings.riskGuards, riskGuards);
     this.saveState();
     return { settings: this.state.settings, dashboard: this.getDashboard() };
   }
@@ -707,14 +801,12 @@ export class BrowserCloudEngine {
     const eqCop = eqUsdt * rate;
     const closed = this.state.closedTrades;
     const wins = closed.filter((t) => t.netPnlUsdt > 0);
-    const guaranteedOpenWins = openPositions.filter((p) => p.tp1Hit).length;
-    const effTotal = closed.length + guaranteedOpenWins;
     const gW = wins.reduce((a, t) => a + t.netPnlUsdt, 0);
     const gL = closed.filter((t) => t.netPnlUsdt <= 0).reduce((a, t) => a + Math.abs(t.netPnlUsdt), 0);
     const certifiedRows = this.mtfMatrix.filter((r) => r.bestCertification?.certified);
     const certifiedAvgWrPct = certifiedRows.length
       ? round2(certifiedRows.reduce((a, r) => a + r.bestCertification.historicalWinRatePct, 0) / certifiedRows.length)
-      : 89.86;
+      : null;
     const netGainCop = eqCop - this.state.initialCapitalCop;
     const netGainPct = (netGainCop / this.state.initialCapitalCop) * 100;
 
@@ -724,10 +816,9 @@ export class BrowserCloudEngine {
       totalEquityUsdt: round4(eqUsdt),
       cashCop: round2(this.state.cashUsdt * rate),
       totalFeesPaidCop: round2(this.state.totalFeesPaidUsdt * rate),
-      riskStatus: { tradingAllowed: true, message: 'Sniper Élite ≥80% WR activo · Anti-Persecución protegiendo tu capital.' },
+      riskStatus: { tradingAllowed: true, message: 'Simulación en el navegador: no usa dinero real.' },
       goalWinRate: {
-        currentPct: round2(effTotal ? ((wins.length + guaranteedOpenWins) / effTotal) * 100 : 0),
-        guaranteedOpenWins,
+        currentPct: round2(closed.length ? (wins.length / closed.length) * 100 : 0),
         certifiedPairsCount: certifiedRows.length,
         certifiedAvgWrPct,
         wins: wins.length,
@@ -839,11 +930,12 @@ export class BrowserCloudEngine {
       candlesBySymbol[s] = (this.candlesBySymbolTf?.[s]?.[activeTf] || []).slice(-110);
     }
     return {
-      version: '7.0.0-cloud',
+      version: '8.0.0-cloud',
       cloudAutonomous: true,
       realtime: this.getRealtimeStatus(),
       colombia: this.colombia,
       portfolio: this.computePortfolio(),
+      flash: this.computeCloudFlashStatus(),
       omegaStatus: this.lastOmegaState || this.recomputeOmegaState(),
       omega125dAudit: this.lastOmega125dAudit,
       productionReadiness: this.getProductionReadiness(),

@@ -76,13 +76,17 @@ function createMockMarketClient() {
     },
     async submitSpotOrder({ symbol, side, rawQty, referencePrice }) {
       this.spotOrdersLog.push({ symbol, side, rawQty, referencePrice });
+      const quoteQty = rawQty * referencePrice;
       return {
-        testedOnly: false,
         orderId: 9000 + this.spotOrdersLog.length,
         status: 'FILLED',
         executedQty: rawQty,
-        netSellableQty: rawQty,
-        avgFillPrice: referencePrice
+        netQty: rawQty,
+        avgFillPrice: referencePrice,
+        quoteQty,
+        costUsdt: quoteQty,
+        netQuoteQty: quoteQty,
+        commissionUsdt: 0
       };
     },
     async placeExchangeProtectiveStop({ symbol, quantity, stopPrice }) {
