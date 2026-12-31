@@ -49,6 +49,7 @@ async function handleCloudApi(path, options = {}) {
   if (path === '/api/forward-test') return eng.runForwardSuite(body);
   if (path === '/api/omega/audit-125d') return eng.runOmegaMultiMonthAudit(body);
   if (path === '/api/arbitrage') return eng.runArbitrage();
+  if (path === '/api/flash/stress-fear100') return eng.runFear100Stress();
   if (path === '/api/fees/calculate') return eng.calculateFees(body);
   if (path === '/api/ai/analyze') return eng.analyzeAi(body.symbol || 'BTCUSDT');
   if (path === '/api/trade/open') return eng.openPosition(body);
@@ -416,6 +417,11 @@ function renderFlash(flash) {
   document.getElementById('flash-eyebrow').textContent = `TURBO FLASH v8.1 · MODO ${profShort} · ${dirLabel} · ${strategyMode(flash)}`;
   renderStrategyAlert('flash', flash);
 
+  const fearlessInput = document.getElementById('flash-prof-fearless100');
+  if (fearlessInput) {
+    const isReal = String(state.dashboard?.settings?.mode || '').startsWith('LIVE');
+    fearlessInput.disabled = isReal;
+  }
   const radio = document.querySelector(`#flash-profile-form input[name="flashProfile"][value="${profId}"]`);
   if (radio) radio.checked = true;
   const activeNote = document.getElementById('flash-profile-active-note');
@@ -766,6 +772,7 @@ function renderOpenPositions(positions) {
 }
 
 const EXIT_LABELS = {
+  TAKE_PROFIT_1_FULL: 'Objetivo rápido TP1 (100%)',
   TAKE_PROFIT_2: 'Objetivo TP2 en vivo',
   TRAILING_BE_PROFIT: 'Candado Ratchet en ganancia',
   FLASH_TIME: 'Rotación rápida por tiempo',
@@ -1375,6 +1382,42 @@ async function boot() {
   });
 
   document.getElementById('btn-flash-resume')?.addEventListener('click', handleResumeStrategy);
+  document.getElementById('btn-flash-fear100')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.textContent = 'Simulando Miedo 100%...';
+    try {
+      const report = await api('/api/flash/stress-fear100', { method: 'POST', body: '{}' });
+      const box = document.getElementById('flash-fear100-box');
+      const tbody = document.getElementById('flash-fear100-tbody');
+      if (box && tbody && Array.isArray(report?.results)) {
+        box.hidden = false;
+        tbody.innerHTML = report.results
+          .map((r) => {
+            const cls = r.netCop >= 0 ? 'text-ok' : 'text-danger';
+            const tagCls = r.netCop >= 0 ? 'tag-ok' : 'tag-danger';
+            return `
+              <tr>
+                <th scope="row">${escapeHtml(r.shortLabel)}${r.simulationOnly ? ' <small class="muted">(Simulación)</small>' : ''}</th>
+                <td>${r.totalTrades}</td>
+                <td>${r.wins}G / ${r.losses}P (${r.winRatePct}%)</td>
+                <td class="${cls}"><strong>${fmtSignedCop(r.netCop)} (${fmtPct(r.retPct)})</strong></td>
+                <td>${fmtCop(r.feesCop)}</td>
+                <td>-${r.maxDdPct}%</td>
+                <td><span class="tag ${tagCls}">${escapeHtml(r.verdict)}</span></td>
+              </tr>
+            `;
+          })
+          .join('');
+      }
+      showToast('Simulación de Miedo al 100% completada con comisiones reales.');
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Simular Mercado en Miedo 100%';
+    }
+  });
   document.getElementById('flash-profile-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const chosen = document.querySelector('#flash-profile-form input[name="flashProfile"]:checked')?.value || 'apex';

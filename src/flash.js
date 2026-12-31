@@ -115,6 +115,42 @@ export const FLASH_PROFILES = {
       minCvdLong: 0.515
     },
     arbMinNetPct: 0.045
+  },
+  fearless100: {
+    id: 'fearless100',
+    label: 'Full 100% Sin Miedo (92% Lote · Alta Frecuencia · Solo Simulación)',
+    shortLabel: 'FULL 100% SIN MIEDO',
+    simulationOnly: true,
+    slots: 2,
+    opensPerCycle: 2,
+    slotShare: 0.92,
+    defaultMaxDdPct: 25,
+    enableMicroShort: true,
+    reboundMaxHoldMs: 45 * 60_000,
+    windows: [
+      { candles: 3, minutes: 15, dropPct: 0.55 },
+      { candles: 6, minutes: 30, dropPct: 0.8 },
+      { candles: 12, minutes: 60, dropPct: 1.1 }
+    ],
+    minCoinDropPct: 0.85,
+    tp1Recovery: 0.48,
+    tp2Recovery: 0.85,
+    reboundTp1Fraction: 1.0, // cosecha 100% al primer toque de TP1 en milisegundos
+    reboundStopPct: 2.2,
+    sniper: {
+      topN: 4,
+      maxBtcChop: 64,
+      maxCoinChop: 62,
+      minAdx: 16,
+      slAtr: 1.9,
+      tp1R: 0.65,
+      tp2R: 1.8,
+      tp1Fraction: 1.0,
+      maxHoldMs: 90 * 60_000,
+      maxCvdShort: 0.5,
+      minCvdLong: 0.5
+    },
+    arbMinNetPct: 0.02
   }
 };
 
@@ -184,6 +220,7 @@ export function evaluateFlashRebound({
   openTime = null,
   livePrices = null,
   btcBull = false,
+  allowShort = false,
   feeRate = 0.00075,
   slippageRate = 0.0002,
   profile = 'balanced'
@@ -191,6 +228,8 @@ export function evaluateFlashRebound({
   const prof = getFlashProfile(profile);
   const scale = btcBull ? FLASH.bullScale : 1.0;
   const rt = 2 * feeRate + 2 * slippageRate;
+  const minMultiple = prof.simulationOnly ? 1.8 : 2.8;
+  const holdMs = prof.reboundMaxHoldMs || FLASH.reboundMaxHoldMs;
   const entries = [];
 
   for (const [symbol, candles] of Object.entries(candles5mBySymbol)) {
@@ -248,7 +287,7 @@ export function evaluateFlashRebound({
       const dropDist = recentHigh - coin.currentPrice;
       const tp1Dist = dropDist * prof.tp1Recovery;
       const tp2Dist = dropDist * prof.tp2Recovery;
-      if (tp1Dist / coin.currentPrice < rt * 2.8) continue;
+      if (tp1Dist / coin.currentPrice < rt * minMultiple) continue;
 
       const entry = coin.currentPrice;
       const stopLoss = roundPrice(entry * (1 - prof.reboundStopPct / 100));
@@ -265,17 +304,58 @@ export function evaluateFlashRebound({
         tp1Fraction: prof.reboundTp1Fraction,
         initialRiskDist: roundPrice(dropDist * 0.6),
         trailAtrMult: 1.9,
-        maxHoldMs: FLASH.reboundMaxHoldMs,
+        maxHoldMs: holdMs,
         score: round4(130 + Math.abs(dropPct) * 15),
         reason: `[${prof.shortLabel}] Flash Rebound LONG: cayó ${Math.abs(dropPct).toFixed(2)}% con barrido del mercado (cosecha Tick ${Math.round(prof.reboundTp1Fraction * 100)}% en $${roundPrice(entry + tp1Dist)}).`
       });
     }
-    candidates.sort((a, b) => b.score - a.score);
   }
+
+  // En modo Full 100% Sin Miedo (solo simulación), también captura subidas verticales agotadas en SHORT 1x rápido
+  if (prof.enableMicroShort && allowShort && entries.length >= 4) {
+    for (const coin of entries) {
+      const p15 = changeAt(coin, 3) ?? 0;
+      const p30 = changeAt(coin, 6) ?? 0;
+      const maxPump = Math.max(p15, p30);
+      if (maxPump < prof.minCoinDropPct * 1.25) continue;
+      const lastBar = coin.candles[coin.lastIdx];
+      // Exige vela de freno/rechazo para no vender en plena vela verde vertical sin techo
+      if (lastBar && lastBar.close > lastBar.open && !(livePrices?.[coin.symbol] < lastBar.close * 0.9985)) continue;
+
+      const slice = coin.candles.slice(Math.max(0, coin.lastIdx - 8), coin.lastIdx + 1);
+      const recentLow = Math.min(coin.currentPrice, ...slice.map((c) => c.low));
+      const pumpDist = coin.currentPrice - recentLow;
+      const tp1Dist = pumpDist * prof.tp1Recovery;
+      const tp2Dist = pumpDist * prof.tp2Recovery;
+      if (tp1Dist / coin.currentPrice < rt * minMultiple) continue;
+
+      const entry = coin.currentPrice;
+      const stopLoss = roundPrice(entry * (1 + prof.reboundStopPct / 100));
+      candidates.push({
+        symbol: coin.symbol,
+        side: 'SHORT',
+        gear: 'FLASH_EXHAUST_SHORT',
+        dropPct: round4(maxPump),
+        recentHigh: roundPrice(entry),
+        entryPrice: roundPrice(entry),
+        tp1: roundPrice(entry - tp1Dist),
+        tp2: roundPrice(entry - tp2Dist),
+        stopLoss,
+        tp1Fraction: prof.reboundTp1Fraction,
+        initialRiskDist: roundPrice(pumpDist * 0.6),
+        trailAtrMult: 1.9,
+        maxHoldMs: holdMs,
+        score: round4(126 + maxPump * 14),
+        reason: `[${prof.shortLabel}] Flash Exhaustion SHORT 1x: subió +${maxPump.toFixed(2)}% en exceso y giró a la baja (cosecha Tick 100% en $${roundPrice(entry - tp1Dist)}).`
+      });
+    }
+  }
+
+  candidates.sort((a, b) => b.score - a.score);
 
   return {
     profile: prof.id,
-    triggered: activeWindows.length > 0,
+    triggered: candidates.length > 0 || activeWindows.length > 0,
     btcBull,
     coinsEvaluated: entries.length,
     windows,
@@ -613,4 +693,220 @@ export function planFlashEntries({
   }
 
   return plan;
+}
+
+/**
+ * Simulador Instantáneo «Miedo al 100%» (Pánico Extremo + Rebote y Trampa Bajista):
+ * Somete los 4 modos (`shield`, `balanced`, `apex`, `fearless100`) a un escenario de Miedo 100%
+ * usando las monedas reales activas + una cascada de pánico de 3 olas (-3.2%, -5.8% con rebote técnico y -2.4% réplica)
+ * descontando comisiones reales de Binance y deslizamiento de pánico.
+ */
+export function simulateFear100Scenario({
+  candles5mBySymbol = {},
+  capitalCop = 150000,
+  usdtCopRate = 3400,
+  feeRate = 0.00075,
+  slippageRate = 0.0004
+} = {}) {
+  const baseSyms = Object.keys(candles5mBySymbol).filter((s) => candles5mBySymbol[s]?.length >= 20);
+  const syms = (baseSyms.length >= 6 ? baseSyms : ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'TAOUSDT', 'WLDUSDT', 'SUIUSDT', 'DOGEUSDT']).slice(0, 12);
+
+  // Construir secuencia realista de 48 velas 5m (4 horas de Miedo al 100%: 3 olas de liquidación + rebotes elásticos + 1 moneda trampa que sigue cayendo)
+  const startOpen = Date.UTC(2026, 11, 31, 12, 0);
+  const scenarioCandles = {};
+  syms.forEach((sym, idx) => {
+    const refPrice = candles5mBySymbol[sym]?.at(-1)?.close || (idx === 0 ? 95000 : 100 - idx * 5);
+    const beta = idx === 0 ? 0.65 : idx === 1 ? 0.85 : 1.0 + (idx % 5) * 0.24;
+    const isTrapCoin = idx === syms.length - 1; // 1 moneda sufre caída estructural sin rebotar (prueba real de Stop-Loss)
+    let px = refPrice;
+    const arr = [];
+
+    for (let t = 0; t < 54; t++) {
+      let move = 0;
+      if (t >= 12 && t <= 14) move = -0.0115 * beta; // Ola 1: pánico rápido -3.4% a -6%
+      else if (t >= 15 && t <= 18) move = isTrapCoin ? -0.008 * beta : 0.0092 * beta; // Rebote elástico Ola 1
+      else if (t >= 24 && t <= 27) move = -0.014 * beta; // Ola 2: capitulación Miedo 100% (-5.5% a -9.5%)
+      else if (t >= 28 && t <= 33) move = isTrapCoin ? -0.009 * beta : 0.0105 * beta; // Rebote fuerte Ola 2
+      else if (t >= 39 && t <= 41) move = -0.008 * beta; // Ola 3: réplica rápida
+      else if (t >= 42 && t <= 46) move = 0.0065 * beta; // Estabilización
+      else move = (idx % 2 === 0 ? 0.0006 : -0.0006);
+
+      const nextPx = Math.max(refPrice * 0.45, px * (1 + move));
+      const hi = Math.max(px, nextPx) * (move > 0 ? 1.0035 : 1.001);
+      const lo = Math.min(px, nextPx) * (move < 0 ? 0.9965 : 0.999);
+      arr.push({
+        openTime: startOpen + t * FLASH_CANDLE_MS,
+        closeTime: startOpen + (t + 1) * FLASH_CANDLE_MS - 1,
+        open: px,
+        high: hi,
+        low: lo,
+        close: nextPx,
+        volume: 1000 * (Math.abs(move) > 0.008 ? 3.5 : 1)
+      });
+      px = nextPx;
+    }
+    scenarioCandles[sym] = arr;
+  });
+
+  const startUsdt = capitalCop / usdtCopRate;
+  const results = FLASH_PROFILE_IDS.map((profId) => {
+    const prof = getFlashProfile(profId);
+    let cashUsdt = startUsdt;
+    let peakUsdt = startUsdt;
+    let maxDdPct = 0;
+    let wins = 0;
+    let losses = 0;
+    let feesPaidUsdt = 0;
+    const openPos = [];
+    const cooldowns = {};
+
+    for (let t = 13; t < 54; t++) {
+      const barTs = startOpen + t * FLASH_CANDLE_MS;
+      // 1. Evaluar salidas conservadoramente (Stop-Loss SIEMPRE antes que TP1/TP2)
+      for (let p = openPos.length - 1; p >= 0; p--) {
+        const pos = openPos[p];
+        const bar = scenarioCandles[pos.symbol][t];
+        const hitSl = pos.side === 'LONG' ? bar.low <= pos.stopLoss : bar.high >= pos.stopLoss;
+        if (hitSl) {
+          const exitPx = pos.side === 'LONG' ? pos.stopLoss * (1 - slippageRate) : pos.stopLoss * (1 + slippageRate);
+          const gross = pos.side === 'LONG' ? pos.qty * exitPx : pos.qty * (2 * pos.entry - exitPx);
+          const fee = Math.max(0, gross) * feeRate;
+          const net = pos.partialNet + (gross - fee - pos.costUsdt);
+          cashUsdt += Math.max(0, gross - fee);
+          feesPaidUsdt += fee;
+          if (net > 0) wins++;
+          else losses++;
+          cooldowns[pos.symbol] = barTs + 45 * 60_000;
+          openPos.splice(p, 1);
+          continue;
+        }
+
+        const hitTp1 = !pos.tp1Hit && (pos.side === 'LONG' ? bar.high >= pos.tp1 : bar.low <= pos.tp1);
+        if (hitTp1) {
+          pos.tp1Hit = true;
+          if (pos.tp1Fraction >= 0.99 || pos.costUsdt * (1 - pos.tp1Fraction) < MIN_FLASH_SLOT_USDT * 0.66) {
+            const exitPx = pos.side === 'LONG' ? pos.tp1 * (1 - slippageRate * 0.5) : pos.tp1 * (1 + slippageRate * 0.5);
+            const gross = pos.side === 'LONG' ? pos.qty * exitPx : pos.qty * (2 * pos.entry - exitPx);
+            const fee = Math.max(0, gross) * feeRate;
+            const net = gross - fee - pos.costUsdt;
+            cashUsdt += Math.max(0, gross - fee);
+            feesPaidUsdt += fee;
+            if (net > 0) wins++;
+            else losses++;
+            cooldowns[pos.symbol] = barTs + 10 * 60_000;
+            openPos.splice(p, 1);
+            continue;
+          }
+          const partQty = pos.qty * pos.tp1Fraction;
+          const partCost = pos.costUsdt * pos.tp1Fraction;
+          const exitPx = pos.side === 'LONG' ? pos.tp1 * (1 - slippageRate * 0.5) : pos.tp1 * (1 + slippageRate * 0.5);
+          const gross = pos.side === 'LONG' ? partQty * exitPx : partQty * (2 * pos.entry - exitPx);
+          const fee = Math.max(0, gross) * feeRate;
+          cashUsdt += Math.max(0, gross - fee);
+          feesPaidUsdt += fee;
+          pos.partialNet += gross - fee - partCost;
+          pos.qty -= partQty;
+          pos.costUsdt -= partCost;
+          pos.stopLoss = pos.side === 'LONG' ? pos.entry * 1.0025 : pos.entry * 0.9975;
+        }
+
+        const hitTp2 = pos.side === 'LONG' ? bar.high >= pos.tp2 : bar.low <= pos.tp2;
+        const timedOut = barTs >= pos.exitAt || t === 53;
+        if (hitTp2 || timedOut) {
+          const rawPx = hitTp2 ? pos.tp2 : bar.close;
+          const exitPx = pos.side === 'LONG' ? rawPx * (1 - slippageRate * 0.5) : rawPx * (1 + slippageRate * 0.5);
+          const gross = pos.side === 'LONG' ? pos.qty * exitPx : pos.qty * (2 * pos.entry - exitPx);
+          const fee = Math.max(0, gross) * feeRate;
+          const net = pos.partialNet + (gross - fee - pos.costUsdt);
+          cashUsdt += Math.max(0, gross - fee);
+          feesPaidUsdt += fee;
+          if (net > 0) wins++;
+          else losses++;
+          cooldowns[pos.symbol] = barTs + 10 * 60_000;
+          openPos.splice(p, 1);
+        }
+      }
+
+      let eqUsdt = cashUsdt;
+      for (const pos of openPos) {
+        const cl = scenarioCandles[pos.symbol][t].close;
+        eqUsdt += pos.side === 'LONG' ? pos.qty * cl : pos.qty * (2 * pos.entry - cl);
+      }
+      if (eqUsdt > peakUsdt) peakUsdt = eqUsdt;
+      maxDdPct = Math.max(maxDdPct, ((peakUsdt - eqUsdt) / peakUsdt) * 100);
+
+      const evalRes = evaluateFlashRebound({
+        candles5mBySymbol: scenarioCandles,
+        openTime: barTs,
+        btcBull: false,
+        allowShort: true,
+        feeRate,
+        slippageRate,
+        profile: profId
+      });
+      if (evalRes.candidates.length) {
+        const plan = planFlashEntries({
+          candidates: evalRes.candidates,
+          openPositions: openPos,
+          cooldowns,
+          now: barTs,
+          equityUsdt: eqUsdt,
+          cashUsdt,
+          allowShort: true,
+          isSpotMode: false,
+          profile: profId
+        });
+        for (const item of plan) {
+          const entry = item.side === 'LONG' ? item.entryPrice * (1 + slippageRate) : item.entryPrice * (1 - slippageRate);
+          const fee = item.usdt * feeRate;
+          const qty = (item.usdt - fee) / entry;
+          cashUsdt -= item.usdt;
+          feesPaidUsdt += fee;
+          openPos.push({
+            symbol: item.symbol,
+            side: item.side,
+            entry,
+            qty,
+            costUsdt: item.usdt,
+            partialNet: 0,
+            tp1: item.tp1,
+            tp2: item.tp2,
+            tp1Fraction: item.tp1Fraction,
+            tp1Hit: false,
+            stopLoss: item.stopLoss,
+            exitAt: barTs + (item.maxHoldMs || FLASH.reboundMaxHoldMs)
+          });
+        }
+      }
+    }
+
+    const totalTrades = wins + losses;
+    const netUsdt = cashUsdt - startUsdt;
+    const netCop = Math.round(netUsdt * usdtCopRate * 100) / 100;
+    const retPct = round4((netUsdt / startUsdt) * 100);
+    return {
+      profile: profId,
+      label: prof.label,
+      shortLabel: prof.shortLabel,
+      simulationOnly: Boolean(prof.simulationOnly),
+      totalTrades,
+      wins,
+      losses,
+      winRatePct: totalTrades ? Math.round((wins / totalTrades) * 1000) / 10 : 0,
+      netCop,
+      retPct: Math.round(retPct * 100) / 100,
+      feesCop: Math.round(feesPaidUsdt * usdtCopRate),
+      maxDdPct: Math.round(maxDdPct * 100) / 100,
+      verdict: netCop > 0 ? 'GANA EN PÁNICO' : 'PIERDE EN PÁNICO'
+    };
+  });
+
+  return {
+    simulatedAt: new Date().toISOString(),
+    fearIndexSimulated: '0 / 100 (Miedo Extremo al 100% · 3 olas de liquidación + 1 moneda trampa sin rebote)',
+    coinsTested: syms.length,
+    capitalCop,
+    feePct: round4(feeRate * 100),
+    results
+  };
 }

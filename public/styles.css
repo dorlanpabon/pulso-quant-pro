@@ -914,7 +914,7 @@ progress::-moz-progress-bar {
 
 .flash-radio-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(230px, 100%), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
   gap: 0.6rem;
 }
 
@@ -926,11 +926,58 @@ progress::-moz-progress-bar {
   border-radius: 9px;
   border: 1px solid var(--border);
   background: var(--surface-alt);
+  accent-color: var(--accent);
 }
 
 .radio-card:has(input:checked) {
   border-color: var(--accent);
   background: color-mix(in srgb, var(--accent) 12%, var(--surface-alt));
+}
+
+@supports not (accent-color: var(--accent)) {
+  .radio-card input[type="radio"] {
+    position: absolute !important;
+    clip-path: inset(50%) !important;
+    overflow: hidden !important;
+    width: 1px !important;
+    height: 1px !important;
+    margin: -1px !important;
+    padding: 0 !important;
+    border: 0 !important;
+    white-space: nowrap !important;
+  }
+  .radio-card label {
+    position: relative;
+    padding-inline-start: 1.55rem;
+  }
+  .radio-card label::before {
+    content: "";
+    position: absolute;
+    inset-inline-start: 0;
+    inset-block-start: 0.15rem;
+    width: 1.05rem;
+    height: 1.05rem;
+    border-radius: 50%;
+    border: 2px solid var(--muted);
+    background: var(--surface);
+  }
+  .radio-card input[type="radio"]:checked + label::before {
+    border-color: var(--accent);
+    background: radial-gradient(circle, var(--accent) 45%, transparent 50%);
+  }
+  .radio-card input[type="radio"]:focus-visible + label::before {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+}
+
+.fear100-table {
+  --label-2: "Operaciones";
+  --label-3: "Ganadas / Perdidas";
+  --label-4: "Neto en Pesos (COP)";
+  --label-5: "Comisiones";
+  --label-6: "Peor caída";
+  --label-7: "Veredicto";
 }
 
 .radio-card input[type="radio"] {

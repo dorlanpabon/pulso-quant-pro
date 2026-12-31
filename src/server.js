@@ -284,6 +284,11 @@ async function handleApiRequest({ req, res, pathname, method, url, engine, produ
     return sendJson(res, 200, { ok: true, data: engine.getDashboardPayload() });
   }
 
+  if (method === 'POST' && pathname === '/api/flash/stress-fear100') {
+    const report = await engine.flash.runFear100Stress();
+    return sendJson(res, 200, { ok: true, data: report });
+  }
+
   if (method === 'POST' && pathname === '/api/portfolio/reset') {
     const body = await readJsonBody(req);
     const dashboard = await engine.resetPortfolio(Number(body.capitalCop) || 150000);

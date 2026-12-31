@@ -83,16 +83,44 @@
               <label for="flash-prof-balanced"><strong>2. Turbo Equilibrado</strong> <span>33% por orden · Balance precisión/rotación · Freno -16%</span></label>
             </div>
             <div class="radio-card">
-              <input type="radio" id="flash-prof-apex" name="flashProfile" value="apex" checked>
+              <input type="radio" id="flash-prof-apex" name="flashProfile" value="apex">
               <label for="flash-prof-apex"><strong>3. Apex Agresivo 1x</strong> <span>72% compuesto en señal #1 A+ · Gatillo rápido + Runner · Freno -20%</span></label>
+            </div>
+            <div class="radio-card">
+              <input type="radio" id="flash-prof-fearless100" name="flashProfile" value="fearless100" checked>
+              <label for="flash-prof-fearless100"><strong>4. Full 100% Sin Miedo</strong> <span>92% lote · Gatillo -0.55% LONG/SHORT · Cosecha 100% TP1 (Solo Simulación)</span></label>
             </div>
           </div>
           <div class="flash-mode-actions">
             <span id="flash-profile-active-note" class="muted">Modo activo: sincronizando...</span>
-            <button type="submit" class="btn btn-sm btn-primary">Aplicar Modo</button>
+            <div class="controls-inline">
+              <button type="button" id="btn-flash-fear100" class="btn btn-sm btn-ghost">Simular Mercado en Miedo 100%</button>
+              <button type="submit" class="btn btn-sm btn-primary">Aplicar Modo</button>
+            </div>
           </div>
         </fieldset>
       </form>
+
+      <div id="flash-fear100-box" hidden>
+        <h3 id="flash-fear100-caption" class="section-sub">Resultado Prueba «Miedo al 100%» (3 olas de desplome + rebotes + 1 moneda trampa sin rebote · Comisiones reales)</h3>
+        <div tabindex="0" role="region" aria-labelledby="flash-fear100-caption" class="table-wrapper">
+          <table class="labeled-responsive-table fear100-table">
+            <caption class="sr-only">Comparativa de los 4 modos bajo un escenario extremo de Miedo al 100%</caption>
+            <thead>
+              <tr>
+                <th scope="col">Modo probado en Miedo 100%</th>
+                <th scope="col">Operaciones</th>
+                <th scope="col">Ganadas / Perdidas</th>
+                <th scope="col">Neto en Pesos (COP)</th>
+                <th scope="col">Comisiones</th>
+                <th scope="col">Peor caída</th>
+                <th scope="col">Veredicto</th>
+              </tr>
+            </thead>
+            <tbody id="flash-fear100-tbody"></tbody>
+          </table>
+        </div>
+      </div>
 
       <div class="flash-gears-grid">
         <article class="legend-card">

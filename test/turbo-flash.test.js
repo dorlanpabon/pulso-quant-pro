@@ -294,3 +294,36 @@ test('Selector de 3 Modos (Shield 25% · Balanced 33% · Apex 72%): Apex dispara
   const firstPos = apexEng.state.positions[0];
   assert.ok(Math.abs(firstPos.costBasisUsdt - totalEq * 0.72) < 0.5, `asigna 72% compuesto 1x (${firstPos.costBasisUsdt} vs ${totalEq * 0.72})`);
 });
+
+test('Modo 4 Full 100% Sin Miedo + Simulador Miedo al 100%: opera micro-movimientos en PAPER_PRO, cosecha 100% en TP1 y está bloqueado con dinero real', async (t) => {
+  const { engine, ex, close5m } = await setupFlash(t, { usdt: 100 });
+  await engine.updateSettings({ flashProfile: 'fearless100' });
+  assert.equal(engine.flash.status().slotSharePct, 92);
+
+  // Micro-caída rápida de -0.9% mediana (SOL -1.4%): los otros 3 modos esperan, pero Full 100% entra ya para probar en vivo
+  close5m({ BTCUSDT: 99.2, ETHUSDT: 99.1, SOLUSDT: 98.6, XRPUSDT: 98.9, ADAUSDT: 99.2, LINKUSDT: 99.1 });
+  await engine.runFlashCycle();
+  assert.equal(engine.state.positions.length, 1);
+  const pos = engine.state.positions[0];
+  assert.equal(pos.symbol, 'SOLUSDT');
+
+  // Al primer tick que toca TP1, cosecha el 100% completo de SOLUSDT de inmediato (TAKE_PROFIT_1_FULL)
+  ex.prices.SOLUSDT = pos.tp1 + 0.02;
+  engine.tickThrottleMap.clear();
+  await engine.handleRealtimeBookTick('SOLUSDT', { symbol: 'SOLUSDT', bidPrice: pos.tp1 + 0.02, askPrice: pos.tp1 + 0.03 });
+  assert.equal(engine.state.positions.find((p) => p.symbol === 'SOLUSDT'), undefined, 'cierra el 100% de SOLUSDT al instante en TP1');
+  const closedSol = engine.state.closedTrades.find((tr) => tr.symbol === 'SOLUSDT');
+  assert.equal(closedSol.exitType, 'TAKE_PROFIT_1_FULL');
+  assert.ok(closedSol.netPnlUsdt > 0);
+
+  // Seguridad: al cerrar posiciones de prueba y activar dinero real LIVE_SPOT, baja automáticamente a Apex 1x y prohíbe Full 100%
+  await engine.panicCloseAll();
+  await engine.activateLivePilot({ mode: 'LIVE_SPOT', pilotCapitalCop: 300_000, confirmRiskAcknowledgement: true });
+  assert.equal(engine.state.settings.flashProfile, 'apex');
+  await assert.rejects(engine.updateSettings({ flashProfile: 'fearless100' }), /Solo Simulación|exclusivo para pruebas/i);
+
+  // Simulador instantáneo de Miedo al 100% evalúa los 4 modos con comisiones reales
+  const stress = await engine.flash.runFear100Stress();
+  assert.equal(stress.results.length, 4);
+  assert.ok(stress.results.every((r) => typeof r.netCop === 'number' && r.totalTrades > 0));
+});

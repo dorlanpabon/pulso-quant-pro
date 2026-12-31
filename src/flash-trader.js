@@ -18,7 +18,8 @@ import {
   evaluateLiveTriangularArb,
   getFlashProfile,
   pickCoins,
-  planFlashEntries
+  planFlashEntries,
+  simulateFear100Scenario
 } from './flash.js';
 import { TRACKED_SYMBOLS, TIER1_RADAR_GEMS } from './binance.js';
 import { StrategyTrader } from './strategy-trader.js';
@@ -125,6 +126,7 @@ export class FlashTrader extends StrategyTrader {
       candles5mBySymbol: byCoin5m,
       openTime: closedOpenTime,
       btcBull: this.isBtcBullish(),
+      allowShort: Boolean(engine.state.settings.allowShort) && !this.isSpotOnlyMode(),
       feeRate,
       profile: this.profileId
     });
@@ -144,6 +146,7 @@ export class FlashTrader extends StrategyTrader {
 
     if (this.canTrade()) {
       await engine.syncPositions();
+      await this.settleMissedPaperCandles(candles5m, nowOpen);
       await this.closeExpiredPositions(Date.now());
       await this.checkBrake();
 
@@ -280,6 +283,7 @@ export class FlashTrader extends StrategyTrader {
           candles5mBySymbol: this.cachedCandles5m,
           livePrices,
           btcBull: this.isBtcBullish(),
+          allowShort: Boolean(engine.state.settings.allowShort) && !this.isSpotOnlyMode(),
           feeRate,
           profile: this.profileId
         });
@@ -426,6 +430,62 @@ export class FlashTrader extends StrategyTrader {
     return opened;
   }
 
+  /**
+   * En `PAPER_PRO`, si el computador estuvo suspendido durante varias velas de 5m, verifica honestamente
+   * qué ocurrió en esas velas cerradas (Stop-Loss verificado SIEMPRE antes que TP1/TP2).
+   */
+  async settleMissedPaperCandles(candles5m, nowOpen) {
+    const { engine } = this;
+    for (const pos of [...this.positions]) {
+      if (pos.mode !== 'PAPER_PRO' || !pos.openedAt) continue;
+      const fromTs = pos.lastCheckedCandleTs || pos.openedAt;
+      const closedBars = (candles5m[pos.symbol] || []).filter((c) => c.openTime >= fromTs && c.openTime < nowOpen);
+      if (!closedBars.length) continue;
+      pos.lastCheckedCandleTs = closedBars.at(-1).openTime + FLASH_CANDLE_MS;
+
+      for (const bar of closedBars) {
+        const isShort = pos.side === 'SHORT';
+        const hitSl = isShort ? bar.high >= pos.stopLoss : bar.low <= pos.stopLoss;
+        if (hitSl) {
+          await engine.executeClose(pos.id, {
+            exitType: pos.tp1Hit ? 'TRAILING_BE_PROFIT' : 'STOP_LOSS',
+            reason: 'Stop alcanzado durante vela cerrada de 5m.',
+            bookTickersOverride: { [pos.symbol]: { bidPrice: pos.stopLoss, askPrice: pos.stopLoss } }
+          });
+          break;
+        }
+        const hitTp2 = pos.tp2 && (isShort ? bar.low <= pos.tp2 : bar.high >= pos.tp2);
+        if (hitTp2) {
+          await engine.executeClose(pos.id, {
+            exitType: 'TAKE_PROFIT_2',
+            reason: 'Objetivo TP2 alcanzado durante vela cerrada de 5m.',
+            bookTickersOverride: { [pos.symbol]: { bidPrice: pos.tp2, askPrice: pos.tp2 } }
+          });
+          break;
+        }
+        const hitTp1 = !pos.tp1Hit && pos.tp1 && (isShort ? bar.low <= pos.tp1 : bar.high >= pos.tp1);
+        if (hitTp1) {
+          await engine.harvestPartialTp1(pos, pos.tp1);
+          if (!engine.state.positions.includes(pos)) break;
+        }
+      }
+    }
+  }
+
+  async runFear100Stress() {
+    if (Object.keys(this.cachedCandles5m).length < 6 && this.engine.market.fetchRecentCandles) {
+      const coins = await this.refreshCoins();
+      this.cachedCandles5m = await this.engine.market.fetchRecentCandles(coins).catch(() => ({}));
+    }
+    const rate = this.engine.lastMarketSnapshot.colombia?.usdtCopRate || this.engine.state.referenceUsdtCopRate || 3400;
+    return simulateFear100Scenario({
+      candles5mBySymbol: this.cachedCandles5m,
+      capitalCop: this.engine.state.initialCapitalCop || 150000,
+      usdtCopRate: rate,
+      feeRate: this.engine.getFeeRate()
+    });
+  }
+
   async closeExpiredPositions(now = Date.now()) {
     const expired = this.positions.filter((p) => p.exitAt && now >= p.exitAt && !p.pendingSell);
     if (!expired.length) return;
@@ -503,6 +563,7 @@ export class FlashTrader extends StrategyTrader {
           candles5mBySymbol: this.cachedCandles5m,
           livePrices: Object.keys(livePrices).length ? livePrices : null,
           btcBull: this.isBtcBullish(),
+          allowShort: Boolean(this.engine.state.settings.allowShort) && !this.isSpotOnlyMode(),
           feeRate,
           profile: this.profileId
         }),
@@ -526,14 +587,17 @@ export class FlashTrader extends StrategyTrader {
       profileLabel: prof.label,
       profileShortLabel: prof.shortLabel,
       slotSharePct: Math.round(prof.slotShare * 100),
-      profilesCatalog: Object.values(FLASH_PROFILES).map(({ id, label, shortLabel, slotShare, slots, defaultMaxDdPct }) => ({
-        id,
-        label,
-        shortLabel,
-        slotSharePct: Math.round(slotShare * 100),
-        slots,
-        defaultMaxDdPct
-      })),
+      profilesCatalog: Object.values(FLASH_PROFILES).map(
+        ({ id, label, shortLabel, slotShare, slots, defaultMaxDdPct, simulationOnly }) => ({
+          id,
+          label,
+          shortLabel,
+          slotSharePct: Math.round(slotShare * 100),
+          slots,
+          defaultMaxDdPct,
+          simulationOnly: Boolean(simulationOnly)
+        })
+      ),
       canTrade: this.canTrade(),
       isSpotOnly: this.isSpotOnlyMode(),
       allowShort: Boolean(this.engine.state.settings.allowShort) && !this.isSpotOnlyMode(),

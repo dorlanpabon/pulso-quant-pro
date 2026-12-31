@@ -17,7 +17,8 @@ import {
   evaluateFlashSniper15m,
   evaluateLiveTriangularArb,
   getFlashProfile,
-  planFlashEntries
+  planFlashEntries,
+  simulateFear100Scenario
 } from './vendor/flash.js';
 
 const TRACKED_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'XRPUSDT', 'DOGEUSDT', 'AVAXUSDT', 'PAXGUSDT'];
@@ -931,6 +932,19 @@ export class BrowserCloudEngine {
       harshStress: simulateOmegaMultiMonth({ candles1hBySymbol, candles4hBySymbol, extraRadarSymbols: TIER1_RADAR_GEMS, capitalCop: capCop, usdtCopRate: rate, feeRate: 0.001, slippageRate: 0.0005, allowShort })
     };
     return this.lastOmega125dAudit;
+  }
+
+  runFear100Stress() {
+    const candles5m = {};
+    for (const s of TRACKED_SYMBOLS) {
+      if (s !== 'PAXGUSDT' && this.candlesBySymbolTf?.[s]?.['5m']?.length) candles5m[s] = this.candlesBySymbolTf[s]['5m'];
+    }
+    return simulateFear100Scenario({
+      candles5mBySymbol: candles5m,
+      capitalCop: this.state.initialCapitalCop || 150000,
+      usdtCopRate: this.colombia.usdtCopRate || 3400,
+      feeRate: this.getFeeRate()
+    });
   }
 
   getDashboard() {

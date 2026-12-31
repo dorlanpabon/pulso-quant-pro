@@ -858,17 +858,32 @@ export class PulsoQuantEngine {
     // Si alguna de las dos partes queda bajo el mínimo de Binance no se divide la orden,
     // pero SÍ se mueve de inmediato el Stop-Loss a Break-Even aquí y en Binance
     const remainingCol = pos.costBasisUsdt - partialCollateral;
+    // En modos de cosecha total al 100% (p. ej. Full 100% Sin Miedo, tp1Fraction >= 0.99), vender el 100% de inmediato en TP1
+    if (partialFrac >= 0.99) {
+      await this.executeClose(pos.id, {
+        exitType: 'TAKE_PROFIT_1_FULL',
+        reason: `Objetivo rápido TP1 cobrado al 100% en tiempo real ($${execPrice}).`,
+        bookTickersOverride: { [pos.symbol]: { bidPrice: execPrice, askPrice: execPrice } }
+      });
+      return;
+    }
     if (partialCollateral < BINANCE_MIN_NOTIONAL_USDT * 1.05 || remainingCol < BINANCE_MIN_NOTIONAL_USDT * 1.05) {
       pos.tp1Hit = true;
+      // En lotes compactos de Turbo Flash asegura el 70% del avance hacia TP1 (en vez de volver casi a cero en Break-Even)
+      const lockFrac = pos.strategyId === FLASH_STRATEGY_ID ? 0.7 : 0;
       if ((pos.side || 'LONG') === 'LONG') {
-        pos.stopLoss = round6(Math.max(pos.stopLoss, pos.avgEntryPrice * (1 + roundTripCost + 0.0006)));
+        const minBe = pos.avgEntryPrice * (1 + roundTripCost + 0.0006);
+        const profitLock = pos.avgEntryPrice + Math.max(0, execPrice - pos.avgEntryPrice) * lockFrac;
+        pos.stopLoss = roundPrice(Math.max(pos.stopLoss, minBe, profitLock));
       } else {
-        pos.stopLoss = round6(Math.min(pos.stopLoss, pos.avgEntryPrice * (1 - roundTripCost - 0.0006)));
+        const minBe = pos.avgEntryPrice * (1 - roundTripCost - 0.0006);
+        const profitLock = pos.avgEntryPrice - Math.max(0, pos.avgEntryPrice - execPrice) * lockFrac;
+        pos.stopLoss = roundPrice(Math.min(pos.stopLoss, minBe, profitLock));
       }
       await this.protectPosition(pos);
       this.logEvent(
         'TP1_LOCK',
-        `[${pos.mode}] TP1 alcanzado en ${pos.symbol}: lote compacto mantenido al 100% para cumplir mínimo Binance ($5 USDT) con Stop en Break-Even ($${pos.stopLoss}).`
+        `[${pos.mode}] TP1 alcanzado en ${pos.symbol}: lote compacto mantenido al 100% para cumplir mínimo Binance ($5 USDT) con ganancia asegurada en Stop ($${pos.stopLoss}).`
       );
       await this.persistState();
       this.broadcastStreamEvent('trade', { type: 'TP1_LOCK', symbol: pos.symbol, position: pos, portfolio: this.computePortfolioSummary() });
@@ -1665,13 +1680,16 @@ export class PulsoQuantEngine {
     if (changesMode) s.mode = patch.mode;
     if (changesEngine) s.strategyEngine = patch.strategyEngine;
     if (FLASH_PROFILE_IDS.includes(patch.flashProfile) && patch.flashProfile !== s.flashProfile) {
+      const targetProf = getFlashProfile(patch.flashProfile);
+      if (targetProf.simulationOnly && isRealMoney(changesMode ? patch.mode : s.mode)) {
+        throw new Error('El modo «Full 100% Sin Miedo» es exclusivo para pruebas rápidas en simulación (PAPER_PRO): con dinero real usa Escudo, Equilibrado o Apex 1x.');
+      }
       s.flashProfile = patch.flashProfile;
-      const prof = getFlashProfile(patch.flashProfile);
       if (!patch.riskGuards?.flashMaxDrawdownPct) {
-        s.riskGuards.flashMaxDrawdownPct = prof.defaultMaxDdPct;
+        s.riskGuards.flashMaxDrawdownPct = targetProf.defaultMaxDdPct;
       }
       this.flash.recomputeCachedStatus();
-      this.logEvent('FLASH', `Modo Turbo Flash cambiado a ${prof.label} (freno de cartera: -${s.riskGuards.flashMaxDrawdownPct}%).`);
+      this.logEvent('FLASH', `Modo Turbo Flash cambiado a ${targetProf.label} (freno de cartera: -${s.riskGuards.flashMaxDrawdownPct}%).`);
     }
     if (patch.strategyId && STRATEGIES[patch.strategyId]) s.strategyId = patch.strategyId;
     if (TIMEFRAMES.includes(patch.interval)) s.interval = patch.interval;
@@ -1837,6 +1855,10 @@ export class PulsoQuantEngine {
     this.state.settings.enableExchangeHardStop = true;
     this.state.settings.autopilotOmega = true;
     this.state.settings.feeTier = cred.hasBnbFeeDiscount ? 'bnb_discount' : 'standard';
+    if (usesRealMoney && getFlashProfile(this.state.settings.flashProfile).simulationOnly) {
+      this.state.settings.flashProfile = 'apex';
+      this.state.settings.riskGuards.flashMaxDrawdownPct = getFlashProfile('apex').defaultMaxDdPct;
+    }
     if (mode === 'LIVE_SPOT' || mode === 'TESTNET_SPOT') {
       this.state.settings.allowShort = false;
     }
